@@ -3,6 +3,68 @@
   color: var(--fg);
 }
 
+/* Ikon Bantuan bergulir (pengecualian aturan animasi): pita ikon digeser satu langkah dengan
+   kurva seperti saklar, lalu berganti pelan ke tanda tanya saat istirahat atau diarahkan kursor. */
+.help-glyph {
+  position: relative;
+  display: block;
+  width: 21px;
+  height: 21px;
+}
+
+.help-roll {
+  display: block;
+  width: 21px;
+  height: 21px;
+  overflow: hidden;
+  transition: opacity 0.3s ease;
+}
+
+.help-strip {
+  display: flex;
+  transition: transform 0.45s cubic-bezier(0.65, 0, 0.35, 1);
+}
+
+.help-strip > span {
+  display: block;
+  flex: none;
+  width: 21px;
+  height: 21px;
+}
+
+.help-glyph .help-q {
+  position: absolute;
+  inset: 0;
+  opacity: 0;
+  transition: opacity 0.3s ease;
+}
+
+/* Saat istirahat pita langsung kembali ke awal tanpa animasi (ikon di ujung sama dengan awal). */
+.help-glyph.resting .help-strip {
+  transition: none;
+}
+
+/* Tanda tanya saat istirahat, diarahkan kursor, atau menunya sedang terbuka. */
+.help-glyph.resting .help-roll,
+.help-trigger:hover .help-roll,
+.help-trigger:has(+ .help-menu:popover-open) .help-roll {
+  opacity: 0;
+}
+
+.help-glyph.resting .help-q,
+.help-trigger:hover .help-q,
+.help-trigger:has(+ .help-menu:popover-open) .help-q {
+  opacity: 1;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .help-strip,
+  .help-roll,
+  .help-glyph .help-q {
+    transition: none;
+  }
+}
+
 .help-menu,
 .extension-dialog {
   box-sizing: border-box;

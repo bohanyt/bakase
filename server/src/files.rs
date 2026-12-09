@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::{path::PathBuf, sync::Arc};
+use tower_http::services::ServeFile;
 
 #[derive(Debug, Clone, Serialize, PartialEq)]
 pub struct FileRef {
@@ -1301,9 +1302,18 @@ pub enum FileStore {
         dir: PathBuf,
         user_id: i64,
         conversation_id: String,
+        access: Option<FileAccess>,
     },
     /// Hanya ke folder lokal, untuk `rag-hub-server tanya`.
     Local { dir: PathBuf },
+}
+
+#[derive(Clone)]
+pub struct FileAccess {
+    pub user: crate::acl::AuthUser,
+    pub sources: std::sync::Arc<Vec<crate::config::SourceConfig>>,
+    pub session: String,
+    pub areas: std::sync::Arc<std::sync::Mutex<crate::acl::SourceAreas>>,
 }
 
 pub(crate) fn new_id() -> String {
@@ -1311,6 +1321,34 @@ pub(crate) fn new_id() -> String {
 }
 
 impl FileStore {
+    pub(crate) fn access(&self) -> Option<&FileAccess> {
+        match self {
+            Self::User { access, .. } => access.as_ref(),
+            Self::Local { .. } => None,
+        }
+    }
+
+    pub(crate) fn areas(&self) -> crate::acl::SourceAreas {
+        self.access()
+            .map(|access| access.areas.lock().unwrap().clone())
+            .unwrap_or_default()
+    }
+
+    pub(crate) async fn recheck(&self) -> Result<(), String> {
+        if let Self::User {
+            db,
+            access: Some(access),
+            ..
+        } = self
+            && !crate::auth::access_unchanged(db, &access.user, &access.session)
+                .await
+                .unwrap_or(false)
+        {
+            return Err(crate::agent::ACCESS_CHANGED.into());
+        }
+        Ok(())
+    }
+
     /// Isi terstruktur file milik user di percakapan ini. File user lain atau percakapan
     /// lain tidak bisa dibaca, walau id-nya diketahui.
     #[cfg(test)]
@@ -1334,26 +1372,45 @@ impl FileStore {
             return None;
         }
         let (id, user_id, conversation_id) = (id.to_string(), *user_id, conversation_id.clone());
-        let row: Option<(String, String)> = db
+        let row = db
             .call(move |c| {
                 use rusqlite::OptionalExtension;
                 Ok(c.query_row(
-                    "SELECT kind, spec FROM files
-                     WHERE id = ?1 AND conversation_id = ?3 AND (
-                         user_id = ?2 OR (user_id = ?4 AND EXISTS (
+                    "SELECT f.kind, f.spec, f.source_areas, f.provenance_version FROM files f
+                     WHERE f.id = ?1 AND f.conversation_id = ?3 AND (
+                         f.user_id = ?2 OR (f.user_id = ?4 AND EXISTS (
                              SELECT 1 FROM archived_conversations
                              WHERE conversation_id = ?3 AND original_user_id = ?2
                          ))
                      )",
                     rusqlite::params![id, user_id, conversation_id, crate::archive::SYSTEM_ID],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
+                    |r| {
+                        Ok((
+                            r.get::<_, String>(0)?,
+                            r.get::<_, String>(1)?,
+                            crate::acl::read_provenance(r, 2)?,
+                        ))
+                    },
                 )
                 .optional()?)
             })
             .await
             .ok()
             .flatten();
-        let (kind, spec) = row?;
+        let (kind, spec, areas) = row?;
+        if let Some(access) = self.access() {
+            if !areas.readable(&access.user, &access.sources) {
+                return None;
+            }
+            if let Some(areas) = areas.areas().filter(|areas| !areas.is_empty()) {
+                self.recheck().await.ok()?;
+                access.areas.lock().unwrap().extend(areas.iter().cloned());
+            }
+        } else if !matches!(areas, crate::acl::Provenance::Legacy)
+            && !matches!(areas, crate::acl::Provenance::Known(areas) if areas.is_empty())
+        {
+            return None;
+        }
         Some((kind, serde_json::from_str(&spec).ok()?))
     }
 
@@ -1425,12 +1482,13 @@ impl FileStore {
                 dir,
                 user_id,
                 conversation_id,
+                ..
             } => {
                 let owner = Owner {
                     user_id: *user_id,
                     conversation_id: Some(conversation_id.clone()),
                 };
-                store_file(db, dir, owner, display, kind, bytes, spec).await
+                store_file(db, dir, owner, display, kind, bytes, (spec, self.areas())).await
             }
             FileStore::Local { dir } => {
                 let size = bytes.len() as i64;
@@ -1461,8 +1519,9 @@ pub async fn store_file(
     display: String,
     kind: &str,
     bytes: Vec<u8>,
-    spec: &Value,
+    (spec, areas): (&Value, crate::acl::SourceAreas),
 ) -> anyhow::Result<FileRef> {
+    let areas = serde_json::to_string(&areas)?;
     let id = new_id();
     let size = bytes.len() as i64;
     let path = path_of(dir, owner.user_id, &id, kind);
@@ -1480,9 +1539,9 @@ pub async fn store_file(
         .call(move |c| {
             let (id, name, kind, spec) = row;
             c.execute(
-                "INSERT INTO files (id, user_id, conversation_id, name, kind, size, spec, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
-                rusqlite::params![id, owner.user_id, owner.conversation_id, name, kind, size, spec, crate::db::now()],
+                "INSERT INTO files (id, user_id, conversation_id, name, kind, size, spec, created_at, source_areas, provenance_version)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 1)",
+                rusqlite::params![id, owner.user_id, owner.conversation_id, name, kind, size, spec, crate::db::now(), areas],
             )?;
             Ok(())
         })
@@ -1499,24 +1558,50 @@ pub async fn store_file(
     })
 }
 
-/// Memesan satu tempat lampiran yang belum dikirim untuk `user_id`, kalau jumlahnya masih di
-/// bawah `max`. Hitung dan pesan dalam satu transaksi tulis (`BEGIN IMMEDIATE`), jadi atomik
-/// juga antar dua proses server. Baris pesanan (nama dan jenis kosong) diisi `fill_reserved`
-/// atau dihapus `release_reserved`; yang tertinggal (proses mati) ikut dibersihkan sebagai
-/// file yatim.
+/// Batas file per user.
+#[derive(Clone, Copy, Debug)]
+pub struct Quota {
+    /// Lampiran yang belum dikirim.
+    pub pending: i64,
+    /// Ukuran semua file miliknya di tabel `files`: lampiran yang belum dikirim, yang sudah
+    /// terkirim, dan file buatan Bakase, termasuk file di percakapan yang sudah dihapus. Percakapan
+    /// yang dihapus diarsipkan untuk IT dan filenya tetap di disk (`archive.rs`), jadi menghapus
+    /// percakapan tidak mengembalikan ruang.
+    pub bytes: i64,
+}
+
+/// Hasil `reserve_pending`.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Reservation {
+    Reserved,
+    /// Lampiran yang belum dikirim sudah `Quota::pending`.
+    TooMany,
+    /// File baru membuat total ukuran melewati `Quota::bytes`.
+    OverQuota,
+    /// Pemanggilnya sudah pergi.
+    Abandoned,
+}
+
+/// Memesan satu tempat lampiran yang belum dikirim untuk `user_id`, berukuran `size` byte,
+/// kalau masih di dalam `quota`. Hitung dan pesan dalam satu transaksi tulis (`BEGIN
+/// IMMEDIATE`), jadi atomik juga antar dua proses server. Baris pesanan (nama dan jenis kosong)
+/// mencatat `size`, jadi unggahan paralel ikut terhitung, lalu diisi `fill_reserved` dengan
+/// ukuran sebenarnya atau dihapus `release_reserved`; yang tertinggal (proses mati) ikut
+/// dibersihkan sebagai file yatim.
 ///
 /// `abandoned`: pemanggilnya sudah pergi (request batal). Dicek di dalam transaksi, jadi
 /// pesanan tidak pernah dibuat setelah pelepasnya (`release_reserved`) berjalan.
 pub async fn reserve_pending(
     db: &Db,
     user_id: i64,
-    max: i64,
+    quota: Quota,
+    size: i64,
     id: String,
     abandoned: Arc<AtomicBool>,
-) -> anyhow::Result<bool> {
+) -> anyhow::Result<Reservation> {
     db.call(move |c| {
         if abandoned.load(Ordering::SeqCst) {
-            return Ok(false);
+            return Ok(Reservation::Abandoned);
         }
         let tx = c.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let pending: i64 = tx.query_row(
@@ -1525,18 +1610,36 @@ pub async fn reserve_pending(
             [user_id],
             |r| r.get(0),
         )?;
-        if pending >= max {
-            return Ok(false);
+        let used: i64 = tx.query_row(USED_BYTES, [user_id], |r| r.get(0))?;
+        if pending >= quota.pending {
+            return Ok(Reservation::TooMany);
+        }
+        if used.saturating_add(size) > quota.bytes {
+            return Ok(Reservation::OverQuota);
         }
         tx.execute(
-            "INSERT INTO files (id, user_id, conversation_id, name, kind, size, spec, created_at)
-             VALUES (?1, ?2, NULL, '', '', 0, '{}', ?3)",
-            rusqlite::params![id, user_id, crate::db::now()],
+            "INSERT INTO files (id, user_id, conversation_id, name, kind, size, spec, created_at, source_areas, provenance_version)
+             VALUES (?1, ?2, NULL, '', '', ?3, '{}', ?4, '[]', 1)",
+            rusqlite::params![id, user_id, size, crate::db::now()],
         )?;
         tx.commit()?;
-        Ok(true)
+        Ok(Reservation::Reserved)
     })
     .await
+}
+
+/// Total ukuran file milik user `?1` (lihat `Quota::bytes`): miliknya sendiri, ditambah file
+/// percakapannya yang sudah diarsipkan ke akun sistem.
+const USED_BYTES: &str = "SELECT
+    (SELECT coalesce(sum(size), 0) FROM files WHERE user_id = ?1)
+  + (SELECT coalesce(sum(f.size), 0) FROM archived_conversations a
+       JOIN files f ON f.conversation_id = a.conversation_id
+     WHERE a.original_user_id = ?1 AND f.user_id = -1)";
+
+/// Total ukuran file milik `user_id` (lihat `Quota::bytes`).
+pub async fn used_bytes(db: &Db, user_id: i64) -> anyhow::Result<i64> {
+    db.call(move |c| Ok(c.query_row(USED_BYTES, [user_id], |r| r.get(0))?))
+        .await
 }
 
 /// Mengisi pesanan `reserve_pending` dengan file yang sudah diperiksa. File ditulis dulu ke
@@ -1737,22 +1840,33 @@ pub(crate) fn filename_parameters(name: &str) -> String {
 
 async fn owned_file(
     state: &AppState,
-    user_id: i64,
+    user: AuthUser,
     id: String,
 ) -> Result<(String, String, String), ApiError> {
     if !valid_id(&id) {
         return Err(not_found());
     }
+    let sources = state.sources.clone();
     let row = state
         .db
         .call(move |c| {
             use rusqlite::OptionalExtension;
-            Ok(c.query_row(
-                "SELECT name, kind, spec FROM files WHERE id = ?1 AND user_id = ?2",
-                rusqlite::params![id, user_id],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
-            )
-            .optional()?)
+            let row = c
+                .query_row(
+                    "SELECT f.name, f.kind, f.spec, f.source_areas, f.provenance_version FROM files f
+                 WHERE f.id = ?1 AND f.user_id = ?2",
+                    rusqlite::params![id, user.id],
+                    |r| {
+                        Ok((
+                            (r.get(0)?, r.get(1)?, r.get(2)?),
+                            crate::acl::read_provenance(r, 3)?,
+                        ))
+                    },
+                )
+                .optional()?;
+            Ok(row
+                .filter(|(_, areas)| areas.readable(&user, &sources))
+                .map(|(file, _)| file))
         })
         .await?;
     row.ok_or_else(not_found)
@@ -1775,6 +1889,17 @@ pub struct MyFile {
 /// File terbaru yang ditampilkan di File Saya.
 const MY_FILES_LIMIT: i64 = 1000;
 
+/// File Saya milik user `?1`, terbaru dulu (lihat `list`).
+const MY_FILES: &str = "SELECT f.id, f.name, f.kind, f.size, f.created_at, c.id, c.title,
+        CASE WHEN m.role IS NOT NULL THEN m.role = 'user'
+             ELSE COALESCE(json_extract(f.spec, '$.lampiran'), 0) = 1 END,
+        f.source_areas, f.provenance_version
+     FROM files f
+     JOIN conversations c ON c.id = f.conversation_id AND c.user_id = f.user_id
+     LEFT JOIN messages m ON m.id = f.message_id
+     WHERE f.user_id = ?1 AND f.name <> ''
+     ORDER BY f.created_at DESC, f.rowid DESC";
+
 /// `GET /api/files`: file di percakapan milik user, terbaru dulu. Lampiran yang belum dikirim
 /// dan percakapan yang sudah dipindah ke arsip tidak ikut. Lampiran tertaut ke pesan user,
 /// file buatan Bakase ke jawaban; kalau pesannya sudah tidak ada, tanda `lampiran` di isi
@@ -1783,23 +1908,16 @@ pub async fn list(
     State(state): State<Arc<AppState>>,
     user: AuthUser,
 ) -> Result<Json<Vec<MyFile>>, ApiError> {
+    let sources = state.sources.clone();
     let rows = state
         .db
         .call(move |c| {
-            let mut stmt = c.prepare(
-                "SELECT f.id, f.name, f.kind, f.size, f.created_at, c.id, c.title,
-                        CASE WHEN m.role IS NOT NULL THEN m.role = 'user'
-                             ELSE COALESCE(json_extract(f.spec, '$.lampiran'), 0) = 1 END
-                 FROM files f
-                 JOIN conversations c ON c.id = f.conversation_id AND c.user_id = f.user_id
-                 LEFT JOIN messages m ON m.id = f.message_id
-                 WHERE f.user_id = ?1 AND f.name <> ''
-                 ORDER BY f.created_at DESC, f.rowid DESC
-                 LIMIT ?2",
-            )?;
-            let rows = stmt
-                .query_map(rusqlite::params![user.id, MY_FILES_LIMIT], |r| {
-                    Ok(MyFile {
+            let mut stmt = c.prepare(MY_FILES)?;
+            let mut rows = stmt.query([user.id])?;
+            let mut files = Vec::new();
+            while let Some(r) = rows.next()? {
+                if crate::acl::read_provenance(r, 8)?.readable(&user, &sources) {
+                    files.push(MyFile {
                         id: r.get(0)?,
                         name: r.get(1)?,
                         kind: r.get(2)?,
@@ -1808,13 +1926,166 @@ pub async fn list(
                         conversation_id: r.get(5)?,
                         conversation_title: r.get(6)?,
                         upload: r.get(7)?,
-                    })
-                })?
-                .collect::<Result<Vec<_>, _>>()?;
-            Ok(rows)
+                    });
+                    if files.len() == MY_FILES_LIMIT as usize {
+                        break;
+                    }
+                }
+            }
+            Ok(files)
         })
         .await?;
     Ok(Json(rows))
+}
+
+#[derive(Deserialize)]
+pub struct SheetQuery {
+    pub(crate) name: Option<String>,
+}
+
+/// Penanda internal: file lampiran tidak bisa dibaca dari disk (dijawab sebagai tidak ditemukan).
+pub(crate) const NOT_READABLE: &str = "file tidak terbaca";
+
+/// Format kolom pratinjau: kosong untuk angka, "tanggal" kalau semua isinya tanggal ISO, "teks"
+/// untuk lainnya (supaya teks berawalan "=" tidak tampil sebagai rumus).
+fn preview_format(rows: &[Value], col: usize) -> Option<&'static str> {
+    let mut values = rows
+        .iter()
+        .filter_map(|row| row.get(col))
+        .filter(|v| !v.is_null())
+        .peekable();
+    values.peek()?;
+    let (mut numbers, mut dates, mut total) = (0, 0, 0);
+    for value in values {
+        total += 1;
+        if value.is_number() {
+            numbers += 1;
+        } else if value
+            .as_str()
+            .is_some_and(|text| crate::docdate::iso_date(text).is_some())
+        {
+            dates += 1;
+        }
+    }
+    if numbers == total {
+        None
+    } else if dates == total {
+        Some("tanggal")
+    } else {
+        Some("teks")
+    }
+}
+
+/// Pratinjau workbook yang terlalu besar untuk disimpan utuh di spec (misalnya 99 sheet): tanpa
+/// `name`, daftar sheet beserta ukurannya; dengan `name`, isi satu sheet bertipe (sampai
+/// `MAX_ROWS` baris), dibaca di proses pembaca yang dibatasi seperti `hitung_xlsx`.
+pub async fn sheet(
+    State(state): State<Arc<AppState>>,
+    user: AuthUser,
+    Path(id): Path<String>,
+    axum::extract::Query(query): axum::extract::Query<SheetQuery>,
+) -> Result<Json<Value>, ApiError> {
+    let (name, kind, _) = owned_file(&state, user.clone(), id.clone()).await?;
+    let path = path_of(&state.files_dir, user.id, &id, &kind);
+    sheet_preview(kind, name, query.name, async move {
+        tokio::fs::read(&path)
+            .await
+            .map_err(|_| NOT_READABLE.to_owned())
+    })
+    .await
+}
+
+/// Isi pratinjau per sheet (lihat `sheet`), dipakai juga oleh dokumen sumber. `read` dijalankan
+/// di dalam antrean pembaca Excel; galat `NOT_READABLE` dijawab sebagai tidak ditemukan.
+pub(crate) async fn sheet_preview(
+    kind: String,
+    file: String,
+    sheet: Option<String>,
+    read: impl Future<Output = Result<Vec<u8>, String>>,
+) -> Result<Json<Value>, ApiError> {
+    if !crate::documents::is_excel(&kind) {
+        return Err(ApiError::bad_request(
+            "Pratinjau per sheet hanya untuk file Excel.",
+        ));
+    }
+    let sheet = sheet.filter(|n| !n.trim().is_empty());
+    let options = crate::attachments::excel_calc::Options {
+        file,
+        sheet: sheet.clone(),
+        sheets: None,
+        sql: sheet.as_ref().map(|_| "SELECT * FROM data".to_owned()),
+        budget: usize::MAX,
+        pending: false,
+        header_row: 1,
+        simpan: sheet.as_ref().map(|_| "pratinjau".to_owned()),
+    };
+    // Antrean yang sama dengan hitung_xlsx (dua pembaca sekaligus, dengan batas waktunya), jadi
+    // membuka banyak tab tidak menjalankan banyak proses pembaca.
+    let calculated = crate::attachments::with_excel_slot(async {
+        let bytes = read.await?;
+        crate::attachments::calculate_excel(&kind, options, bytes).await
+    })
+    .await;
+    let worker = crate::attachments::excel_calc::WORKER_ERROR;
+    let calculated = match calculated {
+        Ok(output) => output,
+        Err(message) if message == NOT_READABLE => return Err(not_found()),
+        Err(message) if message == worker => {
+            return Err(ApiError::new(
+                axum::http::StatusCode::SERVICE_UNAVAILABLE,
+                message,
+            ));
+        }
+        Err(message) => return Err(ApiError::bad_request(message)),
+    };
+    let output: Value = serde_json::from_str(&calculated)
+        .map_err(|_| ApiError::new(axum::http::StatusCode::SERVICE_UNAVAILABLE, worker))?;
+    let Some(sheet) = sheet else {
+        let sheets: Vec<Value> = output["sheets"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|entry| {
+                Some(json!({
+                    "name": entry.get(0)?.as_str()?,
+                    "rows": entry.get(1)?,
+                    "columns": entry.get(2)?,
+                }))
+            })
+            .collect();
+        return Ok(Json(json!({ "sheets": sheets })));
+    };
+    // Pratinjau hanya untuk satu sheet dengan nama persis (nama khusus seperti "*" memilih
+    // gabungan sheet, yang punya kolom tambahan).
+    if output["sheet"].as_str() != Some(sheet.as_str()) {
+        return Err(ApiError::bad_request("Sheet tidak ditemukan."));
+    }
+    // Kolom pertama hasil SELECT * adalah nomor baris asli; pratinjau menghitungnya sendiri.
+    let titles = output["simpan"]["judul"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    let rows: Vec<Value> = output["simpan"]["baris"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|row| {
+            row.as_array()
+                .map(|cells| Value::Array(cells.iter().skip(1).cloned().collect()))
+        })
+        .collect();
+    let columns: Vec<Value> = titles
+        .iter()
+        .skip(1)
+        .enumerate()
+        .map(|(col, title)| json!({ "header": title, "format": preview_format(&rows, col) }))
+        .collect();
+    Ok(Json(json!({
+        "name": sheet,
+        "columns": columns,
+        "rows": rows,
+        "terpotong": output["simpan"]["terpotong"] == true,
+    })))
 }
 
 pub async fn download(
@@ -1822,26 +2093,48 @@ pub async fn download(
     user: AuthUser,
     Path(id): Path<String>,
 ) -> Result<Response, ApiError> {
-    let (name, kind, _) = owned_file(&state, user.id, id.clone()).await?;
-    let bytes = tokio::fs::read(path_of(&state.files_dir, user.id, &id, &kind))
+    use axum::http::{HeaderValue, StatusCode};
+    let (name, kind, _) = owned_file(&state, user.clone(), id.clone()).await?;
+    // Isi file dialirkan dari disk. Request kosong: Range dan validator dari browser diabaikan,
+    // jadi jawabannya selalu file utuh, sama seperti saat file masih dibaca ke memori.
+    let mut file = ServeFile::new(path_of(&state.files_dir, user.id, &id, &kind));
+    let mut response = file
+        .try_call(axum::extract::Request::new(axum::body::Body::empty()))
         .await
-        .map_err(|_| not_found())?;
+        .map_err(|_| not_found())?
+        .into_response();
+    if response.status() != StatusCode::OK {
+        return Err(not_found());
+    }
+    let headers = response.headers_mut();
+    headers.remove(header::ACCEPT_RANGES);
+    headers.remove(header::LAST_MODIFIED);
+    headers.remove(header::ETAG);
     // Lampiran berasal dari user: browser tidak boleh menebak jenisnya atau menjalankannya
     // sebagai halaman. Gambar tetap tampil di <img> walau disposisinya attachment.
-    Ok((
-        [
-            (header::CONTENT_TYPE, mime_of(&kind).to_string()),
-            (header::CONTENT_DISPOSITION, content_disposition(&name)),
-            (header::CACHE_CONTROL, "private, no-store".to_string()),
-            (header::X_CONTENT_TYPE_OPTIONS, "nosniff".to_string()),
-            (
-                header::CONTENT_SECURITY_POLICY,
-                "default-src 'none'; sandbox".to_string(),
-            ),
-        ],
-        bytes,
-    )
-        .into_response())
+    headers.insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static(mime_of(&kind)),
+    );
+    headers.insert(
+        header::CONTENT_DISPOSITION,
+        content_disposition(&name)
+            .parse()
+            .expect("nama file sudah di-encode"),
+    );
+    headers.insert(
+        header::CACHE_CONTROL,
+        HeaderValue::from_static("private, no-store"),
+    );
+    headers.insert(
+        header::X_CONTENT_TYPE_OPTIONS,
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        header::CONTENT_SECURITY_POLICY,
+        HeaderValue::from_static("default-src 'none'; sandbox"),
+    );
+    Ok(response)
 }
 
 pub async fn preview(
@@ -1849,7 +2142,7 @@ pub async fn preview(
     user: AuthUser,
     Path(id): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
-    let (name, kind, spec) = owned_file(&state, user.id, id).await?;
+    let (name, kind, spec) = owned_file(&state, user, id).await?;
     let mut spec: Value = serde_json::from_str(&spec).unwrap_or(Value::Null);
     if kind == "pptx" && spec["lampiran"] != true {
         crate::pptx::format_preview_table_numbers(&mut spec);
@@ -1885,6 +2178,25 @@ pub async fn preview(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Kuota dan File Saya mencari lewat index `files_user`, termasuk urutan terbaru dulu.
+    #[test]
+    fn quota_and_my_files_use_the_user_index() {
+        let db = Db::open_in_memory().unwrap();
+        for query in [USED_BYTES, MY_FILES] {
+            let plan = db
+                .call_blocking(|c| {
+                    let mut stmt = c.prepare(&format!("EXPLAIN QUERY PLAN {query}"))?;
+                    let plan = stmt
+                        .query_map([1], |r| r.get::<_, String>(3))?
+                        .collect::<rusqlite::Result<Vec<_>>>()?;
+                    Ok(plan.join("; "))
+                })
+                .unwrap();
+            assert!(plan.contains("USING INDEX files_user"), "{query}: {plan}");
+            assert!(!plan.contains("TEMP B-TREE"), "{query}: {plan}");
+        }
+    }
 
     fn spec(rows: Vec<Vec<Value>>) -> XlsxSpec {
         serde_json::from_value(json!({

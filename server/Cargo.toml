@@ -10,7 +10,6 @@ cuda = ["ort/cuda"]
 anyhow = "1.0.104"
 argon2 = "0.6.0"
 async-openai = { version = "0.43.0", features = ["chat-completion", "responses", "byot"] }
-async-stream = "0.3.6"
 axum = "0.8.9"
 axum-extra = { version = "0.12.6", features = ["cookie"] }
 base64 = "0.23.1"
@@ -26,7 +25,8 @@ zip = { version = "=8.6.0", default-features = false, features = ["deflate"] }
 docx-rs = "0.4.22"
 futures = "0.3.34"
 hex = "0.4.3"
-image = { version = "=0.25.10", default-features = false, features = ["bmp", "dds", "exr", "ff", "gif", "hdr", "ico", "jpeg", "png", "pnm", "tga", "tiff", "webp"] }
+# Format gambar di ingest, lampiran, dan index gambar. Format lain dicatat sebagai tidak didukung.
+image = { version = "=0.25.10", default-features = false, features = ["bmp", "gif", "jpeg", "png", "tiff", "webp"] }
 ort = { version = "=2.0.0-rc.13", default-features = false, features = ["std", "api-18", "ndarray", "load-dynamic"] }
 jsonwebtoken = { version = "12.0", default-features = false, features = ["aws_lc_rs"] }
 rand = "0.10.4"
@@ -36,7 +36,7 @@ pulldown-cmark = { version = "0.13.6", default-features = false }
 unicase = "2.10"
 unicode-segmentation = "1.13.3"
 unicode-width = "0.2.3"
-quick-xml = "0.42"
+quick-xml = { version = "0.42", features = ["serialize"] }
 # Kurs USD-IDR dan Microsoft OIDC; TLS dan versinya sama dengan async-openai.
 reqwest = { version = "0.13", default-features = false, features = ["form", "json"] }
 rpassword = "7.5.5"
@@ -64,10 +64,25 @@ xberg-native-pdf = "=1.3.10"
 keyring-core = "1.0.1"
 windows-native-keyring-store = "1.1.0"
 windows-service = "0.8.1"
-windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authentication_Identity", "Win32_System_JobObjects", "Win32_System_Threading"] }
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Globalization", "Win32_Security", "Win32_Security_Authentication_Identity", "Win32_Storage_FileSystem", "Win32_System_JobObjects", "Win32_System_Services", "Win32_System_SystemInformation", "Win32_System_Threading", "Win32_UI_Shell"] }
 
 [dev-dependencies]
 aws-lc-rs = "1.19"
 http-body-util = "0.1.5"
 tokio = { version = "1.54.1", features = ["test-util"] }
 tower = { version = "0.5.3", features = ["util"] }
+
+# Build harian (cargo test/check) lebih hemat disk: kode sendiri tetap punya nomor baris di
+# backtrace, dependensi tanpa debug info. Build rilis tidak terpengaruh.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
+# Hash Argon2 di test dan server dev tetap cepat walau build tanpa optimasi.
+[profile.dev.package.argon2]
+opt-level = 3
+
+[profile.dev.package.blake2]
+opt-level = 3

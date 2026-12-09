@@ -1006,7 +1006,11 @@ export function readFocus() {
     // Kalau daftar tab sheet tidak dikenali: tab terpilih yang paling bawah di layar.
     const lowest = () => tabs.reduce((low, tab) => (!low || tab.getBoundingClientRect().top > low.getBoundingClientRect().top ? tab : low), null);
     const sheetTab = tabs.find((tab) => sheetList.test(listName(tab))) || lowest();
-    const sheet = sheetTab ? name(sheetTab) : "";
+    // Nama yang tampil di tab ("Rekap A"), apa adanya. Hanya label aksesibel Excel Online (dipakai
+    // kalau tab tidak punya teks) yang dibuang awalan "Worksheet "-nya.
+    const tabText = (tab) => clean(tab.innerText || tab.textContent || "", 80) ||
+      name(tab).replace(/^(worksheet|lembar kerja)\s+/i, "");
+    const sheet = sheetTab ? tabText(sheetTab) : "";
     if (sheet) items.push(`sheet aktif ${quote(sheet)}`);
     const cell = (nameBox.value || "").trim();
     if (/^[\p{L}\p{N}_.$:!' ]{1,60}$/u.test(cell)) items.push(`sel dipilih ${cell}`);
@@ -1074,7 +1078,7 @@ export function readPage(prefix = "", base = 0, afterScroll = false) {
     refs.set(id, { node: new WeakRef(el), rowIndex: el.closest(ROW_SELECTOR)?.getAttribute("aria-rowindex") });
     return `[${id}]`;
   };
-  const { deepAll, shadowUp, touchesSecret, blockText, nameOf, descOf, fieldValue, cellText } = pageContent();
+  const { deepAll, shadowUp, blockText, nameOf, descOf, fieldValue, cellText } = pageContent();
 
   const lines = [];
   let used = 0;

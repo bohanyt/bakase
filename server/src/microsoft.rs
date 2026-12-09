@@ -62,6 +62,10 @@ CREATE INDEX IF NOT EXISTS microsoft_addresses_user ON microsoft_addresses (user
 CREATE TABLE IF NOT EXISTS imported_access_bans (
     email TEXT NOT NULL PRIMARY KEY COLLATE NOCASE
 );
+CREATE TABLE IF NOT EXISTS microsoft_primary_emails (
+    user_id INTEGER PRIMARY KEY REFERENCES microsoft_identities(user_id) ON DELETE CASCADE,
+    email TEXT NOT NULL UNIQUE COLLATE NOCASE
+);
 CREATE TRIGGER IF NOT EXISTS microsoft_address_user_insert AFTER INSERT ON users
 BEGIN
     DELETE FROM microsoft_addresses WHERE email = NEW.email AND user_id <> NEW.id;
@@ -200,6 +204,8 @@ enum Failure {
     Pending,
     Disabled,
     Linked,
+    /// Akun admin lokal yang belum tertaut tidak ditautkan otomatis lewat alamat.
+    Admin,
     Pilot,
     Unavailable,
     Canceled,
@@ -214,6 +220,7 @@ impl Failure {
             Self::Pending => "access",
             Self::Disabled => "disabled",
             Self::Linked => "linked",
+            Self::Admin => "admin",
             Self::Pilot => "pilot",
             Self::Unavailable => "unavailable",
             Self::Canceled => "canceled",
@@ -694,7 +701,7 @@ async fn finish(
     };
     let token = auth::new_token();
     let hash = auth::token_hash(&token);
-    let ttl = state.auth.session_hours * 3600;
+    let ttl = state.auth.session_ttl();
     let pilot = settings.pilot.clone();
     // Staf kantor yang tidak mendapat departemen dari impor ARCHIVE memakai akses Umum.
     let default_access: Vec<String> = state
@@ -719,8 +726,16 @@ async fn finish(
                 &pilot,
                 &default_access,
             )?;
+            record_primary_email(&tx, result.as_ref().ok().copied(), mail.as_deref(), &tenant, &oid)?;
             let result = match result {
-                Ok(id) if auth::insert_session(&tx, &hash, id, ttl, None, false)? => Ok(()),
+                Ok(id) if auth::insert_session(&tx, &hash, id, ttl, None, false)? => {
+                    tx.execute(
+                        "UPDATE sessions SET microsoft_tenant = ?1, microsoft_oid = ?2,
+                             microsoft_email = ?3, microsoft_verified_emails = ?4 WHERE token_hash = ?5",
+                        params![tenant, oid, mail, serde_json::to_string(&emails)?, hash],
+                    )?;
+                    Ok(())
+                }
                 Ok(_) => Err(Failure::Pending),
                 Err(failure) => Err(failure),
             };
@@ -730,6 +745,48 @@ async fn finish(
         .await
         .map_err(|_| Failure::Unavailable)?;
     result.map(|()| token)
+}
+
+fn record_primary_email(
+    tx: &Transaction<'_>,
+    user_id: Option<i64>,
+    email: Option<&str>,
+    tenant: &str,
+    oid: &str,
+) -> rusqlite::Result<()> {
+    // Klaim email yang berpindah mencabut sesi Microsoft lama tanpa memindah akun Bakase.
+    if let Some(email) = email {
+        tx.execute(
+            "DELETE FROM sessions WHERE microsoft_tenant IS NOT NULL AND user_id IN (
+                 SELECT p.user_id FROM microsoft_primary_emails p
+                 JOIN microsoft_identities i ON i.user_id = p.user_id
+                 WHERE p.email = ?1 AND (i.tenant_id <> ?2 OR i.object_id <> ?3)
+             )",
+            params![email, tenant, oid],
+        )?;
+        tx.execute(
+            "DELETE FROM microsoft_primary_emails WHERE email = ?1 AND NOT EXISTS (
+                 SELECT 1 FROM microsoft_identities i WHERE i.user_id = microsoft_primary_emails.user_id
+                   AND i.tenant_id = ?2 AND i.object_id = ?3
+             )",
+            params![email, tenant, oid],
+        )?;
+    }
+    if let Some(id) = user_id {
+        if let Some(email) = email {
+            tx.execute(
+                "INSERT INTO microsoft_primary_emails (user_id, email) VALUES (?1, ?2)
+                 ON CONFLICT(user_id) DO UPDATE SET email = excluded.email",
+                params![id, email],
+            )?;
+        } else {
+            tx.execute(
+                "DELETE FROM microsoft_primary_emails WHERE user_id = ?1",
+                [id],
+            )?;
+        }
+    }
+    Ok(())
 }
 
 /// `emails` berisi alamat email lalu nama masuk, tanpa duplikat.
@@ -790,11 +847,15 @@ fn link_account(
             if id == archive::SYSTEM_ID || status == "disabled" {
                 return Ok(Err(Failure::Disabled));
             }
-            // Alamat email saja tidak cukup untuk mewarisi akun admin, kecuali alamat itu sedang
-            // didaftarkan untuk uji coba.
-            let by_mail_only = emails.last() != Some(matched);
-            if linked || (role == "admin" && by_mail_only && !pilot.contains(matched)) {
+            // Akun admin tidak pernah diwarisi lewat alamat, baik email maupun nama masuk (UPN):
+            // keduanya bisa berpindah ke orang lain saat ganti nama atau alamat lama dipakai
+            // ulang. Admin lokal ditautkan lewat daftar uji coba, atau dijadikan admin setelah
+            // akunnya tertaut.
+            if linked {
                 return Ok(Err(Failure::Linked));
+            }
+            if role == "admin" && !pilot.contains(matched) {
+                return Ok(Err(Failure::Admin));
             }
             if status == "pending" && role == "user" && never_approved {
                 // Email pendaftar lokal tidak pernah diverifikasi. Password buatannya tidak boleh
@@ -864,8 +925,9 @@ fn apply_import(
         |row| access::from_row(row, 0),
     )?;
     let mut staged = tx.prepare(
-        "SELECT a.email, a.is_mail, s.departments
+        "SELECT a.email, a.is_mail, s.departments, scoped.scope
          FROM microsoft_addresses a JOIN imported_access s ON s.email = a.email
+         LEFT JOIN imported_access_scoped scoped ON scoped.email = a.email
          WHERE a.user_id = ?1 ORDER BY a.is_mail DESC",
     )?;
     let rows = staged
@@ -874,21 +936,38 @@ fn apply_import(
                 r.get::<_, String>(0)?,
                 r.get::<_, bool>(1)?,
                 access::from_row(r, 2)?,
+                r.get::<_, Option<String>>(3)?,
             ))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?;
     let mut imported = None;
     let banned = !rows.is_empty() && is_banned(tx, id)?;
-    for (email, is_mail, departments) in rows {
+    for (email, is_mail, departments, scope) in rows {
         if is_mail || fallback == Some(&email) {
-            imported = imported.or(Some(departments));
+            imported = imported.or(Some((departments, scope)));
         }
         tx.execute("DELETE FROM imported_access WHERE email = ?1", [&email])?;
     }
     if banned {
-        imported = Some(Vec::new());
+        access::replace(tx, id, &[])?;
+        return Ok(());
     }
-    let mut departments = imported.unwrap_or_else(|| current.clone());
+    let mut departments = match imported {
+        Some((mut departments, scope)) => {
+            if let Some(scope) = scope {
+                let scope: Vec<String> = serde_json::from_str(&scope)?;
+                departments.extend(
+                    current
+                        .iter()
+                        .filter(|area| !scope.iter().any(|d| d.eq_ignore_ascii_case(area)))
+                        .cloned(),
+                );
+                access::sort_departments(&mut departments);
+            }
+            departments
+        }
+        None => current.clone(),
+    };
     if departments.is_empty()
         && !default_access.is_empty()
         && never_approved(tx, id)?

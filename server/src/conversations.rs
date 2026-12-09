@@ -5,7 +5,7 @@
 use crate::files::FileRef;
 use crate::{
     AppState,
-    acl::{AuthUser, Role},
+    acl::{AuthUser, Provenance},
     agent::SourceRef,
     db::now,
     error::ApiError,
@@ -50,6 +50,8 @@ pub struct StoredMessage {
     steps: serde_json::Value,
     /// Potongan dokumen yang dikutip jawaban ini, hanya yang masih boleh dibaca user.
     sources: Vec<SourceRef>,
+    #[serde(skip)]
+    areas: Provenance,
     /// Jawaban berhenti sebelum selesai.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     partial: bool,
@@ -64,6 +66,7 @@ pub struct AnswerExtras {
     pub file_ids: Vec<String>,
     /// Potongan dokumen yang dikutip jawaban.
     pub sources: Vec<SourceRef>,
+    pub(crate) areas: crate::acl::SourceAreas,
     pub partial: bool,
 }
 
@@ -75,7 +78,7 @@ pub struct ConversationDetail {
     summary: Option<crate::compaction::Summary>,
 }
 
-fn new_id() -> String {
+pub(crate) fn new_id() -> String {
     let mut bytes = [0u8; 16];
     rand::fill(&mut bytes);
     hex::encode(bytes)
@@ -205,6 +208,8 @@ pub async fn get(
     Path(id): Path<String>,
 ) -> Result<Json<ConversationDetail>, ApiError> {
     let user_id = user.id;
+    let file_reader = user.clone();
+    let sources = state.sources.clone();
     let mut detail = state
         .db
         .call(move |c| {
@@ -213,14 +218,14 @@ pub async fn get(
             };
             let mut stmt = c.prepare(
                 "SELECT m.id, m.role, m.content, m.created_at, m.duration_ms, f.rating,
-                        m.reasoning, m.steps, m.sources, m.partial
+                        m.reasoning, m.steps, m.sources, m.partial, m.source_areas, m.provenance_version
                  FROM messages m
                  LEFT JOIN feedback f ON f.message_id = m.id AND f.user_id = ?2
                  WHERE m.conversation_id = ?1 ORDER BY m.id",
             )?;
             let mut messages = stmt
                 .query_map(params![id, user_id], |r| {
-                    let (content, sources) = stored_answer(r.get(2)?, r.get(8)?);
+                    let (content, sources, areas) = stored_answer(r, 2, 8, 10)?;
                     Ok(StoredMessage {
                         id: r.get(0)?,
                         role: r.get(1)?,
@@ -235,11 +240,12 @@ pub async fn get(
                             .and_then(|s| serde_json::from_str(&s).ok())
                             .unwrap_or_else(|| serde_json::json!([])),
                         sources,
+                        areas,
                         partial: r.get(9)?,
                     })
                 })?
                 .collect::<Result<Vec<_>, _>>()?;
-            let mut by_message = files_by_message(c, &id, None)?;
+            let mut by_message = files_by_message(c, &id, None, &file_reader, &sources)?;
             for m in &mut messages {
                 m.files = by_message.remove(&m.id).unwrap_or_default();
             }
@@ -254,7 +260,13 @@ pub async fn get(
         .await?
         .ok_or_else(not_found)?;
     let mut lists: Vec<_> = detail.messages.iter_mut().map(|m| &mut m.sources).collect();
-    let revoked = keep_readable(state.as_ref(), Some(user), &mut lists, history_deadline()).await?;
+    let revoked = keep_readable(
+        state.as_ref(),
+        Some(user.clone()),
+        &mut lists,
+        history_deadline(),
+    )
+    .await?;
     if let Some(index) = &state.docs {
         crate::scan::refresh_citations(
             &state.db,
@@ -265,19 +277,21 @@ pub async fn get(
     }
     let mut first_revoked = None;
     for (message, access) in detail.messages.iter_mut().zip(revoked) {
-        if access.revoked {
+        let denied = !message.areas.readable(&user, &state.sources);
+        if access.revoked || denied {
             first_revoked.get_or_insert(message.id);
         }
-        if access.revoked_image {
-            message.content = IMAGE_ACCESS_REVOKED.into();
+        if access.revoked_image || denied {
+            message.content = revoked_text(access.revoked_image);
+            message.sources.clear();
             message.reasoning = None;
             message.steps = serde_json::json!([]);
             message.files.clear();
         }
     }
-    detail.summary = detail
-        .summary
-        .filter(|summary| summary.readable_before(first_revoked));
+    detail.summary = detail.summary.filter(|summary| {
+        summary.readable_before(first_revoked) && summary.provenance.readable(&user, &state.sources)
+    });
     Ok(Json(detail))
 }
 
@@ -458,13 +472,13 @@ pub async fn search(
                 return Ok((candidates, Vec::new()));
             }
             let marks = (1..=candidates.len()).map(|i| format!("?{i}")).collect::<Vec<_>>().join(",");
-            let sql = format!("SELECT conversation_id,content,sources,{} AS words FROM messages
+            let sql = format!("SELECT conversation_id,content,sources,{} AS words,source_areas,provenance_version FROM messages
                 WHERE conversation_id IN ({marks}) AND words != 0 ORDER BY id", mask("content", candidates.len()+1));
             let values = candidates.iter().map(|row| &row.0).chain(patterns.iter());
             let mut stmt = c.prepare(&sql)?;
             let matches = stmt.query_map(rusqlite::params_from_iter(values), |r| {
-                let (content, sources) = stored_answer(r.get(1)?, r.get(2)?);
-                Ok((r.get::<_, String>(0)?,content,sources,r.get::<_, u16>(3)?))
+                let (content, sources, areas) = stored_answer(r, 1, 2, 4)?;
+                Ok((r.get::<_, String>(0)?,content,sources,r.get::<_, u16>(3)?,areas))
             })?.collect::<rusqlite::Result<Vec<_>>>()?;
             Ok((candidates, matches))
         }).await?;
@@ -472,8 +486,8 @@ pub async fn search(
         let mut lists: Vec<_> = matches.iter_mut().map(|row| &mut row.2).collect();
         let revoked = keep_readable(&state, Some(user.clone()), &mut lists, deadline).await?;
         let mut readable = HashMap::new();
-        for ((id, content, _, mask), access) in matches.into_iter().zip(revoked) {
-            if !access.revoked_image {
+        for ((id, content, _, mask, areas), access) in matches.into_iter().zip(revoked) {
+            if !access.revoked_image && areas.readable(&user, &state.sources) {
                 let entry = readable.entry(id).or_insert((0, content));
                 entry.0 |= mask;
             }
@@ -530,42 +544,6 @@ pub async fn rename(
     Ok(StatusCode::NO_CONTENT)
 }
 
-pub async fn delete(
-    State(state): State<Arc<AppState>>,
-    user: AuthUser,
-    Path(id): Path<String>,
-) -> Result<StatusCode, ApiError> {
-    let (n, files) = state
-        .db
-        .call(move |c| {
-            let mut stmt = c.prepare(
-                "SELECT id, kind FROM files WHERE conversation_id = ?1 AND user_id = ?2",
-            )?;
-            let files = stmt
-                .query_map(params![id, user.id], |r| {
-                    Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
-                })?
-                .collect::<Result<Vec<_>, _>>()?;
-            let n = c.execute(
-                "DELETE FROM conversations WHERE id = ?1 AND user_id = ?2",
-                params![id, user.id],
-            )?;
-            Ok((n, files))
-        })
-        .await?;
-    if n == 0 {
-        return Err(not_found());
-    }
-    // Baris file ikut terhapus lewat cascade; isinya di disk dihapus di sini.
-    for (file_id, kind) in files {
-        let path = crate::files::path_of(&state.files_dir, user.id, &file_id, &kind);
-        if let Err(e) = tokio::fs::remove_file(&path).await {
-            tracing::warn!("file {} tidak terhapus: {e}", path.display());
-        }
-    }
-    Ok(StatusCode::NO_CONTENT)
-}
-
 /// Untuk model, supaya "lanjutkan" tidak dianggap meneruskan jawaban yang sudah utuh.
 const PARTIAL_NOTE: &str = "\n\n[Jawaban ini berhenti sebelum selesai.]";
 
@@ -576,6 +554,9 @@ pub struct Turn {
     pub question_id: i64,
     pub title: String,
     pub history: Vec<ChatMessage>,
+    pub(crate) areas: crate::acl::SourceAreas,
+    pub(crate) reader: AuthUser,
+    pub(crate) session: Option<String>,
     pub message_ids: Vec<i64>,
     pub summary: Option<crate::compaction::Summary>,
     pub first_revoked: Option<i64>,
@@ -629,12 +610,18 @@ pub async fn begin_turn(
     message: String,
     attachment_ids: Vec<String>,
 ) -> Result<Turn, ApiError> {
+    let reader = state
+        .db
+        .call(move |c| Ok(acl_user(c, user_id)?))
+        .await?
+        .ok_or_else(ApiError::unauthorized)?;
     begin_keyed_turn(
         state,
-        user_id,
+        reader,
         conversation_id,
         message,
         attachment_ids,
+        None,
         None,
     )
     .await
@@ -642,18 +629,23 @@ pub async fn begin_turn(
 
 /// Membuat percakapan baru atau memastikan percakapan milik user, menyimpan pesan user
 /// beserta lampirannya, lalu mengembalikan seluruh riwayat untuk dikirim ke model.
-/// Kalau lampiran tidak valid, tidak ada yang tersimpan.
+/// Kalau lampiran tidak valid, tidak ada yang tersimpan. Percakapan baru memakai `new_id` kalau
+/// diberikan (ID yang sudah dikunci sebagai giliran aktif sebelum percakapannya ada).
 pub async fn begin_keyed_turn(
     state: &AppState,
-    user_id: i64,
+    reader: AuthUser,
     conversation_id: Option<String>,
     message: String,
     attachment_ids: Vec<String>,
     turn_id: Option<&str>,
+    new_id: Option<String>,
 ) -> Result<Turn, ApiError> {
+    let user_id = reader.id;
     let turn_key = turn_id.map(|turn_id| turn_key(user_id, turn_id));
     let traces = state.traces.clone();
     let deployment = state.llm.deployment().to_owned();
+    let file_reader = reader.clone();
+    let sources = state.sources.clone();
     let prepared = state
         .db
         .call(move |c| {
@@ -671,7 +663,7 @@ pub async fn begin_keyed_turn(
                     (id, title)
                 }
                 None => {
-                    let id = new_id();
+                    let id = new_id.unwrap_or_else(self::new_id);
                     let title = match attached.first() {
                         Some(f) if message.trim().is_empty() => {
                             title_from(&format!("Lampiran: {}", f.name))
@@ -687,7 +679,8 @@ pub async fn begin_keyed_turn(
                 }
             };
             tx.execute(
-                "INSERT INTO messages (conversation_id, role, content, created_at, turn_key) VALUES (?1, 'user', ?2, ?3, ?4)",
+                "INSERT INTO messages (conversation_id, role, content, created_at, turn_key, source_areas, provenance_version)
+                 VALUES (?1, 'user', ?2, ?3, ?4, '[]', 1)",
                 params![id, message, now, turn_key],
             )?;
             let question_id = tx.last_insert_rowid();
@@ -703,13 +696,13 @@ pub async fn begin_keyed_turn(
                 // yang membawa lampiran diberi catatan yang sama. Jawaban yang mengutip
                 // dokumen diberi daftar sumbernya, supaya nomor [n] tetap jelas.
                 let mut stmt = tx.prepare(
-                    "SELECT m.id, m.role, m.content, m.sources, m.partial
+                    "SELECT m.id, m.role, m.content, m.sources, m.partial, m.source_areas, m.provenance_version
                      FROM messages m WHERE m.conversation_id = ?1 ORDER BY m.id",
                 )?;
-                let mut by_message = files_by_message(&tx, &id, Some(&mut sheet_notes))?;
+            let mut by_message = files_by_message(&tx, &id, Some(&mut sheet_notes), &file_reader, &sources)?;
                 stmt
                     .query_map(params![id], |r| {
-                        let (mut content, sources) = stored_answer(r.get(2)?, r.get(3)?);
+                        let (mut content, sources, areas) = stored_answer(r, 2, 3, 5)?;
                         if r.get(4)? {
                             content.push_str(PARTIAL_NOTE);
                         }
@@ -720,28 +713,36 @@ pub async fn begin_keyed_turn(
                             content,
                             by_message.remove(&message_id).unwrap_or_default(),
                             sources,
+                            areas,
                         ))
                     })?
                     .collect::<Result<Vec<_>, _>>()?
             };
-            let reader = acl_user(&tx, user_id)?;
             let summary = crate::compaction::load(&tx, &id)?;
             tx.commit()?;
             let trace = traces.start(question_id, &deployment);
-            Ok(Ok((id, question_id, title, reader, rows, sheet_notes, summary, trace)))
+            Ok(Ok((id, question_id, title, rows, sheet_notes, summary, trace)))
         })
         .await??;
-    let (id, question_id, title, reader, mut rows, sheet_notes, summary, trace) = prepared;
+    let (id, question_id, title, mut rows, sheet_notes, summary, trace) = prepared;
     let mut lists: Vec<_> = rows.iter_mut().map(|row| &mut row.4).collect();
-    let revoked = keep_readable(state, reader, &mut lists, history_deadline()).await?;
+    let revoked =
+        keep_readable(state, Some(reader.clone()), &mut lists, history_deadline()).await?;
     let mut first_revoked = None;
-    for ((message_id, _, content, files, _), access) in rows.iter_mut().zip(revoked) {
-        if access.revoked {
+    let mut areas = crate::acl::SourceAreas::new();
+    for ((message_id, _, content, files, sources, message_areas), access) in
+        rows.iter_mut().zip(revoked)
+    {
+        let denied = !message_areas.readable(&reader, &state.sources);
+        if access.revoked || denied {
             first_revoked.get_or_insert(*message_id);
         }
-        if access.revoked_image {
-            *content = IMAGE_ACCESS_REVOKED.into();
+        if access.revoked_image || denied {
+            *content = revoked_text(access.revoked_image);
             files.clear();
+            sources.clear();
+        } else {
+            areas.extend(message_areas.areas().into_iter().flatten().cloned());
         }
     }
     if let Some(index) = &state.docs {
@@ -752,10 +753,14 @@ pub async fn begin_keyed_turn(
         )
         .await?;
     }
+    let summary = summary.filter(|summary| summary.provenance.readable(&reader, &state.sources));
+    if let Some(summary) = &summary {
+        areas.extend(summary.provenance.areas().into_iter().flatten().cloned());
+    }
     let message_ids = rows.iter().map(|row| row.0).collect();
     let history = rows
         .into_iter()
-        .map(|(_, role, mut content, files, sources)| {
+        .map(|(_, role, mut content, files, sources, _)| {
             let mut attachments = Vec::new();
             if role == "user" && !files.is_empty() {
                 if !content.is_empty() {
@@ -786,6 +791,9 @@ pub async fn begin_keyed_turn(
         question_id,
         title,
         history,
+        areas,
+        reader,
+        session: None,
         message_ids,
         summary,
         first_revoked,
@@ -798,15 +806,17 @@ fn files_by_message(
     c: &Connection,
     conversation_id: &str,
     mut sheet_notes: Option<&mut HashMap<String, crate::attachments::FileNote>>,
+    reader: &AuthUser,
+    sources: &[crate::config::SourceConfig],
 ) -> rusqlite::Result<HashMap<i64, Vec<FileRef>>> {
     let mut stmt = c.prepare(
-        "SELECT id, name, kind, size, message_id,
+        "SELECT f.id, f.name, f.kind, f.size, f.message_id,
             CASE WHEN ?2 AND kind IN ('xlsx', 'xls') AND json_valid(spec)
                  THEN json_extract(spec, '$.sheet_note') END,
             CASE WHEN ?2 AND instr(spec, '\"fokus\":') > 0 AND json_valid(spec)
-                 THEN json_extract(spec, '$.fokus') END
-         FROM files
-         WHERE conversation_id = ?1 AND message_id IS NOT NULL ORDER BY created_at, rowid",
+                 THEN json_extract(spec, '$.fokus') END, f.source_areas, f.provenance_version
+         FROM files f
+         WHERE f.conversation_id = ?1 AND f.message_id IS NOT NULL ORDER BY f.created_at, f.rowid",
     )?;
     let mut by_message: HashMap<i64, Vec<FileRef>> = HashMap::new();
     for row in stmt.query_map(params![conversation_id, sheet_notes.is_some()], |r| {
@@ -820,9 +830,13 @@ fn files_by_message(
             },
             r.get::<_, Option<String>>(5)?,
             r.get::<_, Option<String>>(6)?,
+            crate::acl::read_provenance(r, 7)?,
         ))
     })? {
-        let (message_id, file, sheets, focus) = row?;
+        let (message_id, file, sheets, focus, areas) = row?;
+        if !areas.readable(reader, sources) {
+            continue;
+        }
         if let Some(notes) = sheet_notes.as_deref_mut()
             && (sheets.is_some() || focus.is_some())
         {
@@ -842,27 +856,55 @@ fn files_by_message(
 /// Jawaban tersimpan dengan sumbernya. Jawaban lama dengan nomor sitasi yang loncat
 /// diurutkan seperti jawaban baru, sebelum sumber yang aksesnya dicabut dibuang, supaya
 /// nomornya tetap sama setelah itu.
-fn stored_answer(content: String, sources: Option<String>) -> (String, Vec<SourceRef>) {
-    let sources = parse_sources(sources);
-    if sources.is_empty() {
-        return (content, sources);
-    }
-    crate::agent::renumber_citations(&content, sources)
+fn stored_answer(
+    row: &rusqlite::Row<'_>,
+    content: usize,
+    sources: usize,
+    areas: usize,
+) -> rusqlite::Result<(String, Vec<SourceRef>, Provenance)> {
+    let content: String = row.get(content)?;
+    let (sources, provenance) = stored_evidence(row, sources, areas)?;
+    let (content, sources) = crate::agent::renumber_citations(&content, sources);
+    Ok((content, sources, provenance))
 }
 
-fn parse_sources(json: Option<String>) -> Vec<SourceRef> {
-    let mut sources: Vec<SourceRef> = json
-        .and_then(|s| serde_json::from_str(&s).ok())
-        .unwrap_or_default();
+pub(crate) fn stored_evidence(
+    row: &rusqlite::Row<'_>,
+    sources: usize,
+    areas: usize,
+) -> rusqlite::Result<(Vec<SourceRef>, Provenance)> {
+    let provenance = crate::acl::read_provenance(row, areas)?;
+    let sources = row.get_ref(sources)?;
+    let parsed = if sources == rusqlite::types::ValueRef::Null {
+        Ok(None)
+    } else {
+        sources
+            .as_str()
+            .ok()
+            .and_then(|text| serde_json::from_str(text).ok())
+            .map(Some)
+            .ok_or(())
+    };
+    let mut sources: Vec<SourceRef> = match parsed {
+        Ok(sources) => sources.unwrap_or_default(),
+        Err(_) if provenance == Provenance::Legacy => return Ok((Vec::new(), provenance)),
+        Err(_) => return Ok((Vec::new(), Provenance::Unknown)),
+    };
+    if let Provenance::Known(areas) = &provenance
+        && sources.iter().any(|source| !areas.contains(&source.source))
+    {
+        return Ok((Vec::new(), Provenance::Unknown));
+    }
     for source in &mut sources {
         if source.display_title.is_empty() {
             source.display_title = crate::documents::display_title(&source.title);
         }
     }
-    sources
+    Ok((sources, provenance))
 }
 
 /// Role dan departemen user saat ini, untuk mengecek hak akses dokumen.
+#[cfg(test)]
 fn acl_user(c: &Connection, user_id: i64) -> rusqlite::Result<Option<AuthUser>> {
     c.query_row(
         "SELECT role, departments FROM users_with_access WHERE id = ?1 AND status = 'active'",
@@ -873,8 +915,11 @@ fn acl_user(c: &Connection, user_id: i64) -> rusqlite::Result<Option<AuthUser>> 
                 id: user_id,
                 email: String::new(),
                 name: String::new(),
-                departments: crate::access::from_row(r, 1)?,
-                role: Role::parse(&role).unwrap_or(Role::User),
+                departments: crate::access::from_row(r, 1)?
+                    .into_iter()
+                    .filter(|department| !crate::acl::is_big_five(department))
+                    .collect(),
+                role: crate::acl::Role::parse(&role).unwrap_or(crate::acl::Role::User),
             })
         },
     )
@@ -883,6 +928,15 @@ fn acl_user(c: &Connection, user_id: i64) -> rusqlite::Result<Option<AuthUser>> 
 
 const IMAGE_ACCESS_REVOKED: &str =
     "Jawaban ini memuat gambar dari dokumen yang sudah tidak bisa kamu buka.";
+
+fn revoked_text(image: bool) -> String {
+    if image {
+        IMAGE_ACCESS_REVOKED
+    } else {
+        crate::acl::ACCESS_REVOKED
+    }
+    .into()
+}
 
 fn history_deadline() -> tokio::time::Instant {
     tokio::time::Instant::now() + crate::image_index::SEARCH_DEADLINE
@@ -924,27 +978,37 @@ impl From<&SourceRef> for DocumentEvidence {
 
 pub(crate) async fn summary_references(
     state: &AppState,
-    user_id: i64,
-    conversation_id: String,
+    turn: &Turn,
     range: (i64, i64),
     mut references: crate::compaction::References,
-) -> anyhow::Result<Option<crate::compaction::References>> {
+    mut areas: crate::acl::SourceAreas,
+) -> anyhow::Result<Option<(crate::compaction::References, crate::acl::SourceAreas)>> {
+    if !summary_session_current(state, turn).await? {
+        return Ok(None);
+    }
+    let conversation_id = turn.id.clone();
+    let user_id = turn.reader.id;
+    let reader = turn.reader.clone();
+    let config = state.sources.clone();
     let checked = state
         .db
         .call(move |c| {
-            let Some(reader) = acl_user(c, user_id)? else {
-                return Ok(None);
-            };
             if owned(c, &conversation_id, user_id)?.is_none() {
                 return Ok(None);
             }
             let args = params![conversation_id, range.0, range.1];
             let mut stmt = c.prepare(
-                "SELECT sources FROM messages
-                 WHERE conversation_id = ?1 AND id > ?2 AND id <= ?3 AND sources IS NOT NULL",
+                "SELECT sources, source_areas, provenance_version FROM messages
+                 WHERE conversation_id = ?1 AND id > ?2 AND id <= ?3 AND role = 'assistant'",
             )?;
-            for row in stmt.query_map(args, |r| r.get(0))? {
-                for source in parse_sources(row?) {
+            let mut rows = stmt.query(args)?;
+            while let Some(row) = rows.next()? {
+                let (sources, provenance) = stored_evidence(row, 0, 1)?;
+                if !provenance.readable(&reader, &config) {
+                    return Ok(None);
+                }
+                areas.extend(provenance.areas().into_iter().flatten().cloned());
+                for source in sources {
                     references.documents.insert(DocumentEvidence::from(&source));
                     if source.visible() && !source.chunk_id.is_empty() {
                         references.citations.insert((source.doc_id, source.chunk_id));
@@ -958,33 +1022,48 @@ pub(crate) async fn summary_references(
             for row in stmt.query_map(args, |r| r.get(0))? {
                 references.files.insert(row?);
             }
-            Ok(Some((reader, references)))
+            Ok(Some((references, areas)))
         })
         .await?;
-    let Some((reader, references)) = checked else {
+    let Some((references, areas)) = checked else {
         return Ok(None);
     };
     let allowed = readable_evidence(
         state,
-        Some(reader),
+        Some(turn.reader.clone()),
         &references.documents,
         history_deadline(),
     )
     .await?;
-    Ok((allowed.len() == references.documents.len()).then_some(references))
+    Ok((allowed.len() == references.documents.len()).then_some((references, areas)))
 }
 
 pub(crate) async fn can_reuse_summary(
     state: &AppState,
-    user_id: i64,
-    documents: &BTreeSet<DocumentEvidence>,
+    turn: &Turn,
+    summary: &crate::compaction::Summary,
 ) -> anyhow::Result<bool> {
-    let reader = state.db.call(move |c| Ok(acl_user(c, user_id)?)).await?;
-    let Some(reader) = reader else {
+    if !summary.provenance.readable(&turn.reader, &state.sources)
+        || !summary_session_current(state, turn).await?
+    {
         return Ok(false);
-    };
-    let allowed = readable_evidence(state, Some(reader), documents, history_deadline()).await?;
+    }
+    let documents = &summary.references.documents;
+    let allowed = readable_evidence(
+        state,
+        Some(turn.reader.clone()),
+        documents,
+        history_deadline(),
+    )
+    .await?;
     Ok(allowed.len() == documents.len())
+}
+
+async fn summary_session_current(state: &AppState, turn: &Turn) -> anyhow::Result<bool> {
+    match &turn.session {
+        Some(session) => crate::auth::access_unchanged(&state.db, &turn.reader, session).await,
+        None => Ok(true),
+    }
 }
 
 async fn readable_evidence(
@@ -1157,6 +1236,15 @@ pub async fn save_answer(
         .then(|| serde_json::to_string(&extras.steps).ok())
         .flatten();
     let extras_file_ids = extras.file_ids;
+    let mut areas = extras.areas;
+    areas.extend(
+        extras
+            .sources
+            .iter()
+            .filter(|source| !source.source.is_empty())
+            .map(|source| source.source.clone()),
+    );
+    let areas = serde_json::to_string(&areas).ok()?;
     let sources = (!extras.sources.is_empty())
         .then(|| serde_json::to_string(&extras.sources).ok())
         .flatten();
@@ -1166,9 +1254,9 @@ pub async fn save_answer(
             let now = now();
             let tx = c.transaction()?;
             let n = tx.execute(
-                "INSERT INTO messages (conversation_id, role, content, created_at, duration_ms, reply_to, reasoning, steps, sources, partial)
-                 SELECT ?1, 'assistant', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9 WHERE EXISTS (SELECT 1 FROM conversations WHERE id = ?1)",
-                params![conversation_id, content, now, duration_ms, question_id, reasoning, steps, sources, extras.partial],
+                "INSERT INTO messages (conversation_id, role, content, created_at, duration_ms, reply_to, reasoning, steps, sources, partial, source_areas, provenance_version)
+                 SELECT ?1, 'assistant', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 1 WHERE EXISTS (SELECT 1 FROM conversations WHERE id = ?1)",
+                params![conversation_id, content, now, duration_ms, question_id, reasoning, steps, sources, extras.partial, areas],
             )?;
             let id = (n == 1).then(|| tx.last_insert_rowid());
             if let Some(message_id) = id {

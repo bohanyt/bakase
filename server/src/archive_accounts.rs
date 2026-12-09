@@ -280,11 +280,11 @@ mod tests {
              INSERT INTO trace_events VALUES (1,'turn',0,0,'uji',NULL,'{}');
              INSERT INTO feedback (message_id,user_id,rating,shared_answer,created_at) VALUES
                 (2,3,'down','uji',0), (NULL,3,'down','uji lawas',0);
-             INSERT INTO files VALUES
+             INSERT INTO files (id,user_id,conversation_id,message_id,name,kind,size,spec,created_at) VALUES
                 ('file',3,'chat',1,'uji.txt','txt',3,'{}',0),
                 ('draft',3,NULL,NULL,'draf.txt','txt',3,'{}',0);
              INSERT INTO usage_log (created_at,kind,user_id,message_id) VALUES (0,'chat',3,2);
-             INSERT INTO sessions VALUES ('biner-lama',3,0,100);",
+             INSERT INTO sessions (token_hash,user_id,created_at,expires_at) VALUES ('biner-lama',3,0,100);",
         )?;
         db.call(|c| {
             let tx = c.transaction()?;

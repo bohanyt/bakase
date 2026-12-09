@@ -14,6 +14,36 @@ pub(super) enum FileState {
     Failed,
 }
 
+/// Keadaan satu file di simpanan, untuk `embed-gambar --periksa`.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) enum Audit {
+    Indexed,
+    NoImages,
+    Failed,
+    Interrupted,
+    Missing,
+}
+
+pub(super) fn audit(conn: &Connection, id: i64, stamp: &Hash) -> Result<Audit> {
+    Ok(conn
+        .query_row(
+            "SELECT complete, attempts >= ?,
+                    EXISTS (SELECT 1 FROM refs WHERE refs.doc_id = files.doc_id)
+             FROM files WHERE doc_id = ? AND stamp = ?",
+            params![MAX_ATTEMPTS, id, stamp],
+            |row| {
+                Ok(match (row.get(0)?, row.get(1)?, row.get(2)?) {
+                    (true, _, true) => Audit::Indexed,
+                    (true, _, false) => Audit::NoImages,
+                    (false, true, _) => Audit::Failed,
+                    (false, false, _) => Audit::Interrupted,
+                })
+            },
+        )
+        .optional()?
+        .unwrap_or(Audit::Missing))
+}
+
 pub(super) struct Reference {
     pub(super) doc_id: i64,
     pub(super) stamp: Hash,
@@ -181,6 +211,14 @@ impl Store {
         Ok(())
     }
 
+    /// Melupakan file yang sudah mencapai batas percobaan, supaya run ini mencobanya lagi.
+    pub(super) fn retry_failed(&self) -> Result<usize> {
+        Ok(self.conn.execute(
+            "DELETE FROM files WHERE complete = 0 AND attempts >= ?",
+            [MAX_ATTEMPTS],
+        )?)
+    }
+
     pub(super) fn has(&self, hash: &Hash) -> Result<bool> {
         Ok(self
             .conn
@@ -218,29 +256,4 @@ impl Store {
             |row| Ok((row.get::<_, i64>(0)? as u64, row.get::<_, i64>(1)? as u64)),
         )?)
     }
-}
-
-#[allow(dead_code)]
-pub(crate) struct Entry {
-    pub(crate) location: String,
-    pub(crate) vector: Vec<f32>,
-}
-
-pub(super) fn document(path: &Path, id: i64, stamp: &Hash) -> Result<Vec<Entry>> {
-    if !path.is_file() {
-        return Ok(Vec::new());
-    }
-    let conn = Connection::open_with_flags(path, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-    let mut statement = conn.prepare(
-        "SELECT r.location, v.embedding FROM files f JOIN refs r USING(doc_id)
-         JOIN vectors v USING(hash)
-         WHERE f.doc_id = ? AND f.stamp = ? AND f.complete = 1 ORDER BY r.location",
-    )?;
-    let rows = statement.query_map(params![id, stamp], |row| {
-        Ok(Entry {
-            location: row.get(0)?,
-            vector: floats(row.get(1)?)?,
-        })
-    })?;
-    Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
 }

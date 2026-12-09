@@ -80,6 +80,127 @@ pub fn delete_azure_key() -> anyhow::Result<bool> {
     Ok(false)
 }
 
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct TokenGlpi {
+    pub token: String,
+    pub id: i64,
+    pub nama: String,
+}
+
+pub(crate) trait SimpanTokenGlpi: Send + Sync {
+    fn baca(&self, pengguna: i64) -> Result<Option<TokenGlpi>>;
+    fn simpan(&self, pengguna: i64, token: &TokenGlpi) -> Result<()>;
+    fn hapus(&self, pengguna: i64) -> Result<()>;
+}
+
+pub(crate) struct TokenGlpiWindows {
+    instansi: String,
+    sidik_folder: String,
+}
+
+impl TokenGlpiWindows {
+    pub fn baru(instansi: String, data_dir: &std::path::Path) -> Result<Self> {
+        use sha2::{Digest, Sha256};
+
+        let folder = data_dir.canonicalize()?;
+        let sidik = Sha256::digest(folder.as_os_str().as_encoded_bytes());
+        Ok(Self {
+            instansi,
+            sidik_folder: hex::encode(&sidik[..8]),
+        })
+    }
+
+    #[cfg(any(windows, test))]
+    pub(crate) fn nama(&self, pengguna: i64) -> String {
+        format!(
+            "glpi-user-token:{}:{}:{pengguna}",
+            self.instansi, self.sidik_folder
+        )
+    }
+}
+
+#[cfg(windows)]
+fn glpi_entry(name: &str) -> Result<keyring_core::Entry> {
+    entry(name, &format!("rag-hub:{name}"))
+}
+
+#[cfg(windows)]
+fn baca_glpi(name: &str) -> Result<Option<String>> {
+    match glpi_entry(name)?.get_password() {
+        Ok(isi) => Ok(Some(isi)),
+        Err(keyring_core::Error::NoEntry) => Ok(None),
+        Err(e) => Err(e.into()),
+    }
+}
+
+impl SimpanTokenGlpi for TokenGlpiWindows {
+    fn baca(&self, pengguna: i64) -> Result<Option<TokenGlpi>> {
+        #[cfg(windows)]
+        return baca_glpi(&self.nama(pengguna))?
+            .map(|isi| serde_json::from_str(&isi).map_err(Into::into))
+            .transpose();
+        #[cfg(not(windows))]
+        {
+            let _ = (&self.instansi, &self.sidik_folder, pengguna);
+            Ok(None)
+        }
+    }
+
+    fn simpan(&self, pengguna: i64, token: &TokenGlpi) -> Result<()> {
+        #[cfg(windows)]
+        {
+            let isi = serde_json::to_string(token)?;
+            glpi_entry(&self.nama(pengguna))?.set_password(&isi)?;
+            Ok(())
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = (pengguna, token);
+            anyhow::bail!("Penyimpanan token GLPI memerlukan Windows Credential Manager.")
+        }
+    }
+
+    fn hapus(&self, pengguna: i64) -> Result<()> {
+        #[cfg(windows)]
+        match glpi_entry(&self.nama(pengguna))?.delete_credential() {
+            Ok(()) | Err(keyring_core::Error::NoEntry) => Ok(()),
+            Err(e) => Err(e.into()),
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = pengguna;
+            Ok(())
+        }
+    }
+}
+
+pub(crate) fn load_glpi_app_token() -> Result<Option<String>> {
+    #[cfg(windows)]
+    return baca_glpi("glpi-app-token");
+    #[cfg(not(windows))]
+    Ok(None)
+}
+
+pub(crate) fn save_glpi_app_token(token: &str) -> Result<()> {
+    #[cfg(windows)]
+    {
+        let gagal = |_| anyhow!("Token GLPI gagal disimpan di Windows Credential Manager.");
+        let entry = glpi_entry("glpi-app-token")
+            .map_err(|_| anyhow!("Windows Credential Manager tidak bisa dibuka."))?;
+        entry.set_password(token).map_err(gagal)?;
+        ensure!(
+            entry.get_password().map_err(gagal)? == token,
+            "Token GLPI gagal diverifikasi."
+        );
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = token;
+        anyhow::bail!("Penyimpanan token GLPI memerlukan Windows Credential Manager.")
+    }
+}
+
 pub fn load_microsoft_secret(settings: &Settings) -> Result<Option<String>> {
     #[cfg(windows)]
     {

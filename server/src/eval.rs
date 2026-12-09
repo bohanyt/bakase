@@ -448,9 +448,20 @@ async fn run(
         .await
         .map_err(|_| anyhow!("Status isi dokumen gagal dibaca dari database atau index."))?;
     let enabled = questions.len();
-    questions.retain(|question| {
-        let missing = question.expected.difference(&indexed).count();
+    questions.retain_mut(|question| {
+        let missing = question
+            .expected
+            .iter()
+            .filter(|key| !indexed.contains_key(*key))
+            .count();
         if missing == 0 {
+            // Dokumen salinan juga dinilai lewat file asli yang isinya dicari.
+            let originals: Vec<_> = question
+                .expected
+                .iter()
+                .map(|key| indexed[key].clone())
+                .collect();
+            question.expected.extend(originals);
             return true;
         }
         println!("ID {} | dokumen hilang {missing}", question.id);

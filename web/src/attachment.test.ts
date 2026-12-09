@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { ACCEPT, checkFile, extensionOf, pastedName, totalError } from "./attachment.ts";
+import { ACCEPT, checkFile, extensionOf, pastedName, totalError, uploadText } from "./attachment.ts";
 
 const MB = 1024 * 1024;
 
@@ -37,4 +37,11 @@ test("tangkapan layar dari clipboard diberi nama yang jelas", () => {
   assert.equal(pastedName("", "image/jpeg", now), "Tangkapan layar 2026-11-17 09.05.03.jpg");
   assert.equal(pastedName("Foto mesin.png", "image/png", now), "Foto mesin.png");
   assert.equal(pastedName("Laporan.pdf", "application/pdf", now), "Laporan.pdf");
+});
+
+test("chip unggahan menyebut persen, lalu tahap server memeriksa isi file", () => {
+  assert.equal(uploadText(0, "13,8 MB"), "Mengunggah 0% · 13,8 MB");
+  assert.equal(uploadText(0.456, "13,8 MB"), "Mengunggah 45% · 13,8 MB");
+  assert.equal(uploadText(0.999, "13,8 MB"), "Mengunggah 99% · 13,8 MB");
+  assert.equal(uploadText(1, "13,8 MB"), "Memeriksa isi file…");
 });

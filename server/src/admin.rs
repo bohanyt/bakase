@@ -104,6 +104,7 @@ pub async fn update_user(
     let departments = match (req.departments, req.department.as_deref().map(str::trim)) {
         (Some(_), Some(_)) => return Err(ApiError::bad_request("Kirim satu pilihan akses.")),
         (Some(mut departments), None) => {
+            departments.retain(|d| !crate::acl::is_big_five(d));
             for department in &mut departments {
                 *department = canonical_department(department, &state.auth.departments)?;
             }
@@ -169,6 +170,11 @@ pub async fn update_user(
                 ],
             )?;
             // Perubahan hak akses berlaku segera: sesi lama dihapus.
+            let departments = departments.map(|mut departments| {
+                departments.extend(cur_departments.iter().filter(|d| crate::acl::is_big_five(d)).cloned());
+                access::sort_departments(&mut departments);
+                departments
+            });
             if let Some(departments) = departments.filter(|d| *d != cur_departments) {
                 access::replace(&tx, id, &departments)?;
             } else if new_status != cur_status || new_role != cur_role {

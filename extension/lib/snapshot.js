@@ -959,7 +959,7 @@ var AppSnapshot = (function(exports) {
 	}
 	// ../extension/src/pointer.js
 	var RED = "#365a77";
-	/** Tiga denyut, lalu diam 3 detik, berulang sampai disentuh (pengecualian AGENTS.md poin 4). */
+	/** Tiga denyut, lalu diam 3 detik, berulang sampai disentuh (pengecualian aturan animasi). */
 	var PULSE_MS = 600;
 	var PAUSE_MS = 3e3;
 	var GAP = 8;
@@ -2264,7 +2264,8 @@ var AppSnapshot = (function(exports) {
 			};
 			const lowest = () => tabs.reduce((low, tab) => !low || tab.getBoundingClientRect().top > low.getBoundingClientRect().top ? tab : low, null);
 			const sheetTab = tabs.find((tab) => sheetList.test(listName(tab))) || lowest();
-			const sheet = sheetTab ? name(sheetTab) : "";
+			const tabText = (tab) => clean(tab.innerText || tab.textContent || "", 80) || name(tab).replace(/^(worksheet|lembar kerja)\s+/i, "");
+			const sheet = sheetTab ? tabText(sheetTab) : "";
 			if (sheet) items.push(`sheet aktif ${quote(sheet)}`);
 			const cell = (nameBox.value || "").trim();
 			if (/^[\p{L}\p{N}_.$:!' ]{1,60}$/u.test(cell)) items.push(`sel dipilih ${cell}`);
@@ -2325,7 +2326,7 @@ var AppSnapshot = (function(exports) {
 			});
 			return `[${id}]`;
 		};
-		const { deepAll, shadowUp, touchesSecret, blockText, nameOf, descOf, fieldValue, cellText } = pageContent();
+		const { deepAll, shadowUp, blockText, nameOf, descOf, fieldValue, cellText } = pageContent();
 		const lines = [];
 		let used = 0;
 		let cut = false;

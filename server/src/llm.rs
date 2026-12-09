@@ -44,10 +44,13 @@ impl Llm {
             .with_api_version(&cfg.api_version)
             .with_api_key(&cfg.api_key);
         // Hanya menyambung yang dibatasi di sini; jeda di antara event dibatasi loop agen.
+        // Tanpa redirect: key Azure ada di header kustom yang tidak dibuang reqwest saat
+        // pindah host, jadi permintaan tidak boleh diikutkan ke host lain.
         let http = reqwest::Client::builder()
             .connect_timeout(std::time::Duration::from_secs(10))
+            .redirect(reqwest::redirect::Policy::none())
             .build()
-            .unwrap_or_default();
+            .expect("klien HTTP untuk model");
         let v1 = OpenAIConfig::new()
             .with_api_base(format!("{}/openai/v1", cfg.endpoint.trim_end_matches('/')))
             .with_api_key(&cfg.api_key);

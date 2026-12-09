@@ -79,7 +79,10 @@ export function tabUserHeader(): Record<string, string> {
   return tabUserId === null ? {} : { "X-app-User": String(tabUserId) };
 }
 
-export async function api<T>(path: string, init: { method?: string; body?: unknown } = {}): Promise<T> {
+export async function api<T>(
+  path: string,
+  init: { method?: string; body?: unknown; signal?: AbortSignal } = {},
+): Promise<T> {
   const method = init.method ?? (init.body === undefined ? "GET" : "POST");
   const res = await fetch(path, {
     method,
@@ -89,24 +92,62 @@ export async function api<T>(path: string, init: { method?: string; body?: unkno
       ...(method === "GET" || path.startsWith("/api/auth/") ? {} : tabUserHeader()),
     },
     body: init.body === undefined ? undefined : JSON.stringify(init.body),
+    signal: init.signal,
   });
   const status = realStatus(res.status, res.headers.get("X-app-Status"));
   if (status === 401 && !path.startsWith("/api/auth/")) {
     window.dispatchEvent(new Event(UNAUTHORIZED_EVENT));
   }
   if (status === 409) window.dispatchEvent(new Event(SESSION_CHECK_EVENT));
-  if (status < 200 || status >= 300) {
-    let message = `Server menjawab ${status}.`;
-    try {
-      const data = await res.json();
-      if (typeof data?.message === "string") message = data.message;
-    } catch {
-      /* jawaban bukan JSON */
-    }
-    throw new ApiError(status, message);
-  }
+  if (status < 200 || status >= 300) throw new ApiError(status, await errorMessage(res));
   if (status === 204) return undefined as T;
   return (await res.json()) as T;
+}
+
+/** Pesan error dari server (`{ "message": ... }`), atau kodenya kalau jawabannya bukan JSON. */
+export async function errorMessage(res: Response): Promise<string> {
+  try {
+    const data = await res.json();
+    if (typeof data?.message === "string") return data.message;
+  } catch {
+    /* jawaban bukan JSON */
+  }
+  return `Server menjawab ${realStatus(res.status, res.headers.get("X-app-Status"))}.`;
+}
+
+/** Satu event dari stream jawaban: nama dari baris `event:` dan isi JSON dari baris `data:`,
+ * yang bentuknya berbeda per event. */
+export type SseEvent = { event: string; data: any };
+
+/** Event dari body stream server. Frame tanpa `data:` (tanda hidup) dilewati. `read` bisa
+ * diganti, misalnya untuk membatasi lama menunggu. Stream dibatalkan begitu pembaca berhenti. */
+export async function* readSse(
+  body: ReadableStream<Uint8Array<ArrayBuffer>>,
+  read: (reader: ReadableStreamDefaultReader<string>) => Promise<ReadableStreamReadResult<string>> = (reader) => reader.read(),
+): AsyncGenerator<SseEvent> {
+  const reader = body.pipeThrough(new TextDecoderStream()).getReader();
+  let buffer = "";
+  try {
+    while (true) {
+      const { value, done } = await read(reader);
+      if (done) return;
+      buffer += value;
+      let sep: number;
+      while ((sep = buffer.indexOf("\n\n")) !== -1) {
+        const raw = buffer.slice(0, sep);
+        buffer = buffer.slice(sep + 2);
+        let event = "message";
+        let data = "";
+        for (const line of raw.split("\n")) {
+          if (line.startsWith("event:")) event = line.slice(6).trim();
+          else if (line.startsWith("data:")) data += line.slice(5).trim();
+        }
+        if (data) yield { event, data: JSON.parse(data) };
+      }
+    }
+  } finally {
+    void reader.cancel().catch(() => {});
+  }
 }
 
 /** Ukuran potongan unggahan, sama dengan `PART_BYTES` di server. Proxy jaringan di depan hub
@@ -119,6 +160,51 @@ export function uploadParts(size: number, part = PART_BYTES): Array<[number, num
   const parts: Array<[number, number]> = [];
   for (let start = 0; start < size; start += part) parts.push([start, Math.min(size, start + part)]);
   return parts;
+}
+
+function uploadCancelled() {
+  return new ApiError(0, "Unggahan dibatalkan.");
+}
+
+/** Potongan biner berukuran paling besar PART_BYTES dengan kemajuan unggahan. */
+export function uploadBlob<T>(
+  url: string,
+  body: Blob,
+  headers: Record<string, string>,
+  onProgress: (fraction: number) => void,
+): { done: Promise<T>; abort: () => void } {
+  const xhr = new XMLHttpRequest();
+  const done = new Promise<T>((resolve, reject) => {
+    xhr.open("POST", url);
+    xhr.setRequestHeader("Content-Type", "application/octet-stream");
+    for (const [header, value] of Object.entries({ ...ERROR_MODE, ...tabUserHeader(), ...headers })) {
+      xhr.setRequestHeader(header, value);
+    }
+    xhr.upload.onprogress = (e) => {
+      if (e.lengthComputable && e.total > 0) onProgress(Math.min(1, e.loaded / e.total));
+    };
+    xhr.onload = () => {
+      let data: { message?: unknown } | null = null;
+      try {
+        data = JSON.parse(xhr.responseText);
+      } catch {
+        /* jawaban bukan JSON */
+      }
+      const status = realStatus(xhr.status, xhr.getResponseHeader("X-app-Status"));
+      if (status === 401) window.dispatchEvent(new Event(UNAUTHORIZED_EVENT));
+      if (status === 409) window.dispatchEvent(new Event(SESSION_CHECK_EVENT));
+      if (status >= 200 && status < 300 && data) {
+        resolve(data as T);
+        return;
+      }
+      const fallback = status === 413 ? "File terlalu besar." : `Server menjawab ${status}.`;
+      reject(new ApiError(status, typeof data?.message === "string" ? data.message : fallback));
+    };
+    xhr.onerror = () => reject(new ApiError(0, "Gagal mengunggah. Periksa koneksi lalu coba lagi."));
+    xhr.onabort = () => reject(uploadCancelled());
+    xhr.send(body);
+  });
+  return { done, abort: () => xhr.abort() };
 }
 
 /** Mengunggah satu lampiran. Pakai XMLHttpRequest karena fetch belum bisa melaporkan
@@ -138,45 +224,15 @@ export function uploadAttachment(
   } catch {
     // Teks yang tidak bisa dikodekan: unggah tetap jalan tanpa catatan fokus.
   }
-  let current: XMLHttpRequest | null = null;
+  let abortCurrent: (() => void) | undefined;
   let aborted = false;
-  const cancelled = () => new ApiError(0, "Unggahan dibatalkan.");
-  const send = (url: string, body: Blob, extra: Record<string, string>, sent: number) =>
-    new Promise<unknown>((resolve, reject) => {
-      const xhr = new XMLHttpRequest();
-      current = xhr;
-      xhr.open("POST", url);
-      xhr.setRequestHeader("Content-Type", "application/octet-stream");
-      xhr.setRequestHeader("X-File-Name", encodeURIComponent(name));
-      for (const [header, value] of Object.entries({ ...ERROR_MODE, ...tabUserHeader(), ...noted, ...extra })) {
-        xhr.setRequestHeader(header, value);
-      }
-      xhr.upload.onprogress = (e) => {
-        if (e.lengthComputable && e.total > 0 && file.size > 0) {
-          onProgress(Math.min(1, (sent + (e.loaded / e.total) * body.size) / file.size));
-        }
-      };
-      xhr.onload = () => {
-        let data: { message?: unknown } | null = null;
-        try {
-          data = JSON.parse(xhr.responseText);
-        } catch {
-          /* jawaban bukan JSON */
-        }
-        const status = realStatus(xhr.status, xhr.getResponseHeader("X-app-Status"));
-        if (status === 401) window.dispatchEvent(new Event(UNAUTHORIZED_EVENT));
-        if (status === 409) window.dispatchEvent(new Event(SESSION_CHECK_EVENT));
-        if (status >= 200 && status < 300 && data) {
-          resolve(data);
-          return;
-        }
-        const fallback = status === 413 ? "File terlalu besar." : `Server menjawab ${status}.`;
-        reject(new ApiError(status, typeof data?.message === "string" ? data.message : fallback));
-      };
-      xhr.onerror = () => reject(new ApiError(0, "Gagal mengunggah. Periksa koneksi lalu coba lagi."));
-      xhr.onabort = () => reject(cancelled());
-      xhr.send(body);
+  const send = (url: string, body: Blob, extra: Record<string, string>, sent: number) => {
+    const upload = uploadBlob<unknown>(url, body, { "X-File-Name": encodeURIComponent(name), ...noted, ...extra }, (fraction) => {
+      if (file.size > 0) onProgress(Math.min(1, (sent + fraction * body.size) / file.size));
     });
+    abortCurrent = upload.abort;
+    return upload.done;
+  };
   const done = (async () => {
     if (file.size <= PART_BYTES) return (await send("/api/attachments", file, {}, 0)) as FileRef;
     const random = new Uint8Array(16);
@@ -184,7 +240,7 @@ export function uploadAttachment(
     const id = Array.from(random, (b) => b.toString(16).padStart(2, "0")).join("");
     let last: unknown = null;
     for (const [start, end] of uploadParts(file.size)) {
-      if (aborted) throw cancelled();
+      if (aborted) throw uploadCancelled();
       last = await send("/api/attachments/parts", file.slice(start, end), {
         "X-Upload-Id": id,
         "X-Upload-Offset": String(start),
@@ -200,7 +256,7 @@ export function uploadAttachment(
     done,
     abort: () => {
       aborted = true;
-      current?.abort();
+      abortCurrent?.();
     },
   };
 }

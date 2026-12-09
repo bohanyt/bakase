@@ -8,6 +8,7 @@ export const COPY = {
   invalid: ["Proses masuk tidak dapat diverifikasi", "Mulai lagi dari halaman masuk Bakase.", "Coba lagi"],
   disabled: ["Akun dinonaktifkan", "Hubungi tim IT untuk meminta bantuan."],
   linked: ["Akun sudah tertaut", "Email kantor ini sudah tertaut ke akun Microsoft lain. Hubungi tim IT untuk meminta bantuan."],
+  admin: ["Akun admin belum tertaut", "Akun admin tidak ditautkan otomatis ke Microsoft. Masuk dengan password, atau minta tim IT menautkannya."],
   pilot: ["Akses uji coba belum tersedia", "Akun kantor ini belum terdaftar untuk uji coba masuk dengan Microsoft.", "Pilih akun lain"],
   waiting: ["Menunggu Microsoft", "Selesaikan proses masuk di tab baru. Bakase akan melanjutkan otomatis."],
   done: ["Kamu sudah masuk", "Panel Bakase siap digunakan."],

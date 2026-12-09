@@ -16,6 +16,7 @@ pub const INGEST_VISION: &str = "ingest_vision";
 pub const LABEL_SCAN: &str = "label_scan";
 /// Perintah terminal yang memanggil model: `tanya` dan `cek-vision`.
 pub const TERMINAL: &str = "terminal";
+pub const LAPORAN_IT: &str = "laporan_it";
 /// Token yang diproses model embedding lokal. Tanpa biaya, jadi tidak ikut total.
 pub const EMBED: &str = "embed";
 
@@ -294,10 +295,12 @@ pub async fn admin_report(
                 .collect::<Result<Vec<_>, _>>()?;
             let users = tx
                 .prepare(&format!(
-                    "SELECT l.user_id, u.name, u.email, u.department, l.kind, COALESCE(u.departments, '[]'), {SUMS}
+                    "SELECT l.user_id, u.name, u.email, u.department,
+                         CASE WHEN l.kind = '{LAPORAN_IT}' THEN 'chat' ELSE l.kind END AS kelompok,
+                         COALESCE(u.departments, '[]'), {SUMS}
                      FROM usage_log l LEFT JOIN users_with_access u ON u.id = l.user_id
                      WHERE l.created_at >= ?1 AND l.created_at < ?2
-                     GROUP BY l.kind, l.user_id"
+                     GROUP BY kelompok, l.user_id"
                 ))?
                 .query_map([from, to], |r| {
                     Ok(UserUsage {

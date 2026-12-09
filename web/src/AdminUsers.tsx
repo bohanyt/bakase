@@ -604,13 +604,13 @@ export function AdminUsers({ me }: { me: User }) {
               <div className="user-table-checks">
                 {[...new Set([...departments, ...accesses(overlay.row)])].map((department) => (
                   <label key={department}>
-                    <input type="checkbox" checked={selected.includes(department)} disabled={busy}
+                    <input type="checkbox" checked={selected.includes(department)} disabled={busy || department === "Big Five"}
                       onChange={(event) => {
                         const checked = event.target.checked;
                         const single = overlay.row.departments === undefined;
                         setSelected((current) => checked ? single ? [department] : [...current, department] : current.filter((d) => d !== department));
                       }} />
-                    {department}
+                    {department === "Big Five" ? "Big Five (dari ARCHIVE)" : department}
                   </label>
                 ))}
               </div>

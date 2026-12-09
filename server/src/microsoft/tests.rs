@@ -460,8 +460,22 @@ async fn legacy_import_pending_and_admin_keep_correct_access() {
     let user = me(&app, &newly).await;
     assert_eq!(user["departments"], json!(["Operasional", "Review"]));
     assert_eq!(user["role"], "user");
+    // Admin lokal yang belum tertaut tidak diwarisi lewat nama masuk (UPN) sekalipun, karena nama
+    // masuk bisa berpindah ke orang lain. Tidak ada tautan atau sesi yang dibuat.
     let admin = sign_in(&app, &mock, Profile::user(ADMIN, 33), false).await;
-    assert_eq!(me(&app, &admin).await["role"], "admin");
+    assert_eq!(location(&admin), "/?ms=admin");
+    assert!(cookie(&admin, auth::SESSION_COOKIE).is_none());
+    let linked: i64 = db
+        .call(|c| {
+            Ok(c.query_row(
+                "SELECT COUNT(*) FROM microsoft_identities WHERE user_id = 52",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .await
+        .unwrap();
+    assert_eq!(linked, 0);
     let local_pending = sign_in(
         &app,
         &mock,
@@ -471,7 +485,7 @@ async fn legacy_import_pending_and_admin_keep_correct_access() {
     .await;
     assert_eq!(me(&app, &local_pending).await["id"], 55);
 
-    // #139: akun kantor tanpa departemen dari impor ARCHIVE langsung aktif dengan akses Umum, kecuali
+    // akun kantor tanpa departemen dari impor ARCHIVE langsung aktif dengan akses Umum, kecuali
     // alamatnya dilarang di ekspor terakhir.
     db.call(|c| {
         c.execute(
@@ -943,7 +957,134 @@ async fn imported_access_follows_the_mail_address_on_every_login() {
         false,
     )
     .await;
-    assert_eq!(location(&response), "/?ms=linked");
+    assert_eq!(location(&response), "/?ms=admin");
+}
+
+#[tokio::test]
+async fn a_banned_sign_in_alias_blocks_big_five_in_a_fresh_session() {
+    assert_banned_sign_in_alias_blocks_big_five("alias-ban@example.test").await;
+}
+
+#[tokio::test]
+async fn a_banned_sign_in_alias_blocks_big_five_when_it_is_another_accounts_local_email() {
+    assert_banned_sign_in_alias_blocks_big_five("lain@example.test").await;
+}
+
+#[tokio::test]
+async fn a_banned_sign_in_alias_blocks_big_five_when_it_is_another_accounts_microsoft_alias() {
+    assert_banned_sign_in_alias_blocks_big_five("milik-alias@example.test").await;
+}
+
+async fn assert_banned_sign_in_alias_blocks_big_five(alias: &'static str) {
+    let mock = Mock::start().await;
+    let db = Db::open_in_memory().unwrap();
+    seed(&db).await;
+    db.call(|c| {
+        c.execute("INSERT INTO big_five_grants VALUES (?1)", [LEGACY])?;
+        c.execute_batch(
+            "INSERT INTO microsoft_identities VALUES ('tenant-uji','objek-lain',54);
+             INSERT INTO microsoft_addresses VALUES ('milik-alias@example.test',54,0);",
+        )?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+    let app = crate::router(state(&mock, db.clone(), vec![], REGISTERED_REDIRECT.into()));
+    let profile = |sign_in_email| Profile {
+        changed: Some(("email", json!(LEGACY))),
+        ..Profile::user(sign_in_email, 71)
+    };
+    let original = sign_in(&app, &mock, profile(LEGACY), false).await;
+    assert_eq!(
+        me(&app, &original).await["departments"],
+        json!(["Big Five", "Review"])
+    );
+
+    db.call(move |c| {
+        c.execute("INSERT INTO imported_access_bans VALUES (?1)", [alias])?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+    let refreshed = sign_in(&app, &mock, profile(alias), false).await;
+    assert_eq!(me(&app, &refreshed).await["departments"], json!(["Review"]));
+}
+
+#[tokio::test]
+async fn a_reused_primary_email_revokes_the_old_oid_sessions() {
+    let mock = Mock::start().await;
+    let db = Db::open_in_memory().unwrap();
+    seed(&db).await;
+    db.call(|c| {
+        c.execute("INSERT INTO big_five_grants VALUES (?1)", [LEGACY])?;
+        Ok(())
+    })
+    .await
+    .unwrap();
+    let app = crate::router(state(&mock, db, vec![], REGISTERED_REDIRECT.into()));
+    let profile = |upn: &'static str, email: &'static str, oid| Profile {
+        changed: Some(("email", json!(email))),
+        ..Profile::user(upn, oid)
+    };
+    let original = sign_in(&app, &mock, profile(LEGACY, LEGACY, 71), false).await;
+    assert_eq!(
+        me(&app, &original).await["departments"],
+        json!(["Big Five", "Review"])
+    );
+    let old = cookie(&original, auth::SESSION_COOKIE).unwrap();
+    let refreshed = sign_in(
+        &app,
+        &mock,
+        profile("masuk-baru@example.test", LEGACY, 71),
+        false,
+    )
+    .await;
+    assert_eq!(
+        me(&app, &refreshed).await["departments"],
+        json!(["Big Five", "Review"])
+    );
+    let newer = cookie(&refreshed, auth::SESSION_COOKIE).unwrap();
+    let conflicting = sign_in(&app, &mock, profile(LEGACY, LEGACY, 72), false).await;
+    assert_eq!(location(&conflicting), "/?ms=linked");
+    for session in [&old, &newer] {
+        assert_eq!(
+            send(&app, Method::GET, "/api/me", None, Some(pair(session)))
+                .await
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+    }
+    let renamed = sign_in(
+        &app,
+        &mock,
+        profile("masuk-baru@example.test", "email-baru@example.test", 71),
+        false,
+    )
+    .await;
+    assert_eq!(me(&app, &renamed).await["departments"], json!(["Review"]));
+}
+
+#[tokio::test]
+async fn scoped_staged_mail_keeps_access_outside_its_scope() {
+    let db = Db::open_in_memory().unwrap();
+    db.call(|c| {
+        let tx = c.transaction()?;
+        tx.execute_batch(
+            "INSERT INTO users (id,email,name,password_hash,status,department,created_at)
+             VALUES (1,'masuk@example.test','A','','active','Manual',0);
+             INSERT INTO user_departments VALUES (1,'Operasional');
+             INSERT INTO imported_access VALUES
+                ('surat@example.test','[\"Review\"]'), ('masuk@example.test','[\"Operasional\",\"Contoh\"]');
+             INSERT INTO imported_access_scoped (email, scope) VALUES
+                ('surat@example.test','[\"Review\",\"Operasional\"]'), ('masuk@example.test','[\"Operasional\",\"Contoh\"]');",
+        )?;
+        let claims = ["surat@example.test".to_string(), "masuk@example.test".to_string()];
+        assert_eq!(link_account(&tx, claims.first(), &claims, "A", "t", "a", &[], &[])?, Ok(1));
+        let areas = tx.query_row("SELECT departments FROM users_with_access WHERE id=1", [], |r| access::from_row(r, 0))?;
+        assert_eq!(areas, ["Manual", "Review"]);
+        assert_eq!(tx.query_row("SELECT count(*) FROM imported_access", [], |r| r.get::<_, i64>(0))?, 0);
+        Ok(())
+    }).await.unwrap();
 }
 
 #[tokio::test]
@@ -958,6 +1099,9 @@ async fn refreshes_verified_aliases_without_stealing_another_accounts_address() 
              INSERT INTO microsoft_identities VALUES ('t','a',1), ('t','b',2), ('t','c',3);
              INSERT INTO microsoft_addresses VALUES
                 ('lama@example.test',1,1), ('milik-alias@example.test',2,1);
+             INSERT INTO microsoft_primary_emails VALUES (2,'primer-lain@example.test');
+             INSERT INTO sessions (token_hash,user_id,created_at,expires_at,microsoft_tenant,microsoft_oid,microsoft_email)
+                VALUES ('sesi-uji',2,0,100,'t','b','primer-lain@example.test');
              INSERT INTO imported_access VALUES
                 ('milik-akun@example.test','[]'), ('milik-alias@example.test','[]');",
         )?;
@@ -970,6 +1114,11 @@ async fn refreshes_verified_aliases_without_stealing_another_accounts_address() 
             link_account(&tx, claims.first(), &claims, "A", "t", "a", &[], &[])?,
             Ok(1)
         );
+        record_primary_email(&tx, Some(1), Some(&claims[0]), "t", "a")?;
+        assert!(tx.query_row(
+            "SELECT EXISTS (SELECT 1 FROM sessions WHERE token_hash = 'sesi-uji')",
+            [], |r| r.get::<_, bool>(0),
+        )?);
         let order = |tx: &Transaction<'_>| -> rusqlite::Result<Vec<(String, i64, bool)>> {
             tx.prepare("SELECT email,user_id,is_mail FROM microsoft_addresses ORDER BY email")?
                 .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
@@ -1020,8 +1169,10 @@ async fn staged_mail_does_not_override_a_ban_at_the_other_address() {
     db.call(|c| {
         c.execute_batch(
             "INSERT INTO users (id,email,name,password_hash,status,department,created_at)
-                VALUES (1,'masuk@example.test','A','','active',NULL,0);
+                VALUES (1,'masuk@example.test','A','','active','Contoh',0);
+             INSERT INTO sessions (token_hash,user_id,created_at,expires_at) VALUES ('uji',1,0,100);
              INSERT INTO imported_access VALUES ('surat@example.test','[\"Review\"]');
+             INSERT INTO imported_access_scoped (email,scope) VALUES ('surat@example.test','[\"Review\"]');
              INSERT INTO imported_access_bans VALUES ('masuk@example.test');",
         )?;
         let tx = c.transaction()?;
@@ -1041,6 +1192,10 @@ async fn staged_mail_does_not_override_a_ban_at_the_other_address() {
         assert_eq!(
             tx.query_row("SELECT count(*) FROM imported_access", [], |r| r
                 .get::<_, i64>(0))?,
+            0
+        );
+        assert_eq!(
+            tx.query_row("SELECT count(*) FROM sessions", [], |r| r.get::<_, i64>(0))?,
             0
         );
         tx.commit()?;
@@ -1071,18 +1226,20 @@ async fn a_later_complete_import_revokes_and_disposes_of_stale_mail_before_login
     .unwrap();
     let export = dir.join("uji.json");
     let run = async |body: &str, revoke: bool| {
-        fs::write(&export, body).unwrap();
+        let export_fixture = crate::import_access::fixture_ids(serde_json::from_str(body).unwrap());
+        fs::write(&export, export_fixture.to_string()).unwrap();
         let mut args = vec![
             export.to_string_lossy().into_owned(),
             "--peta".into(),
             "Q=Review".into(),
             "--config".into(),
             config.to_string_lossy().into_owned(),
-            "--terapkan".into(),
         ];
         if revoke {
             args.extend(["--cabut-yang-absen".into(), "--konfirmasi-impor".into()]);
         }
+        let code = crate::import_access::cli(&args).await.unwrap().unwrap();
+        args.extend(["--terapkan".into(), "--hasil-simulasi".into(), code]);
         crate::import_access::cli(&args).await.unwrap();
     };
     db.call(|c| {
@@ -1090,7 +1247,7 @@ async fn a_later_complete_import_revokes_and_disposes_of_stale_mail_before_login
             "INSERT INTO users (id,email,name,password_hash,status,department,created_at)
                 VALUES (1,'masuk@example.test','A','','active','Review',0);
              INSERT INTO microsoft_identities VALUES ('t','a',1);
-             INSERT INTO sessions VALUES ('uji',1,0,100);",
+             INSERT INTO sessions (token_hash,user_id,created_at,expires_at) VALUES ('uji',1,0,100);",
         )?;
         Ok(())
     })
@@ -1363,6 +1520,17 @@ async fn flow_and_sessions_cross_slots_and_legacy_sql_still_works() {
         ).unwrap();
         assert_eq!(legacy.0, user["id"].as_i64().unwrap());
         assert_eq!(legacy.1, r#"["Operasional","Review"]"#);
+        let verified: (String, String) = old
+            .query_row(
+                "SELECT microsoft_tenant, microsoft_oid FROM sessions WHERE token_hash = ?1",
+                [&hash],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .unwrap();
+        assert_eq!(
+            verified,
+            (TENANT.to_string(), Uuid::from_u128(22).to_string())
+        );
         old.execute("DELETE FROM sessions WHERE token_hash = ?1", [hash])
             .unwrap();
     }

@@ -3,7 +3,7 @@
 // tidak diubah. Gayanya lewat CSSOM dan ikonnya lewat DOM SVG, jadi tidak terhalang CSP halaman.
 
 const RED = "#365a77";
-/** Tiga denyut, lalu diam 3 detik, berulang sampai disentuh (pengecualian AGENTS.md poin 4). */
+/** Tiga denyut, lalu diam 3 detik, berulang sampai disentuh (pengecualian aturan animasi). */
 const PULSE_MS = 600;
 const PAUSE_MS = 3000;
 const GAP = 8;

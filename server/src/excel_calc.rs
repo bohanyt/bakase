@@ -655,6 +655,27 @@ fn find_sheet<'a>(requested: &str, names: &'a [String]) -> Result<Option<&'a str
     if let Some(name) = names.iter().find(|name| *name == requested) {
         return Ok(Some(name));
     }
+    let found = find_sheet_loosely(requested, names)?;
+    if found.is_some() {
+        return Ok(found);
+    }
+    // Excel Online memberi tab sheet nama aksesibel "Worksheet <nama>"; nama itu bisa terbawa dari
+    // catatan fokus Baca halaman.
+    for prefix in ["worksheet ", "lembar kerja "] {
+        if requested.len() > prefix.len()
+            && requested.is_char_boundary(prefix.len())
+            && requested[..prefix.len()].eq_ignore_ascii_case(prefix)
+        {
+            return find_sheet_loosely(&requested[prefix.len()..], names);
+        }
+    }
+    Ok(None)
+}
+
+fn find_sheet_loosely<'a>(requested: &str, names: &'a [String]) -> Result<Option<&'a str>, String> {
+    if let Some(name) = names.iter().find(|name| *name == requested) {
+        return Ok(Some(name));
+    }
     let key = |name: &str| name.trim().to_lowercase();
     let wanted = key(requested);
     let mut matches = names.iter().filter(|name| key(name) == wanted);
@@ -1327,6 +1348,27 @@ fn query(
             "catatan": "MIN/MAX mengikuti urutan jenis SQLite. Untuk angka saja, saring dengan typeof()."
         });
     }
+    // Kolom teks yang dibaca query, untuk saringan yang tidak menemukan apa pun. Tabel gabungan
+    // beberapa sheet dilewati: nilainya bisa berasal dari sheet di luar saringan.
+    let text_columns: Vec<String> = if multi {
+        Vec::new()
+    } else {
+        columns
+            .iter()
+            .filter(|(_, counts)| counts.get(Kind::Text) > 0)
+            .map(|(letter, _)| (*letter).clone())
+            .collect()
+    };
+    let words = sql_words(sql);
+    let filtered = !text_columns.is_empty()
+        && words
+            .split(|c: char| !c.is_alphanumeric() && c != '_')
+            .any(|word| word.eq_ignore_ascii_case("where") || word.eq_ignore_ascii_case("having"));
+    let counting = words
+        .to_lowercase()
+        .split_whitespace()
+        .collect::<String>()
+        .contains("count(");
     drop(access);
     output["kolom"] = json!(statement.column_names().collect::<Vec<_>>());
     let width = statement.column_count();
@@ -1346,7 +1388,11 @@ fn query(
             .collect();
         let mut rows = Vec::new();
         let mut truncated = false;
-        let mut bytes = 0_usize;
+        // Judul kolom ikut dihitung dalam batas ukuran keluaran.
+        let mut bytes: usize = titles
+            .iter()
+            .map(|title| json!(title).to_string().len() * 2 + 1)
+            .sum();
         let mut result = statement.query([]).map_err(query_error)?;
         while let Some(row) = result.next().map_err(query_error)? {
             if rows.len() == crate::files::MAX_ROWS {
@@ -1372,7 +1418,16 @@ fn query(
             bytes += row_bytes;
             rows.push(Value::Array(cells));
         }
+        let empty = rows.is_empty();
         output["simpan"] = json!({ "judul": titles, "baris": rows, "terpotong": truncated });
+        drop(result);
+        drop(statement);
+        if empty
+            && filtered
+            && let Some(values) = filter_values(&db, &text_columns, SAVE_HINT_BYTES)
+        {
+            output["nilai_kolom"] = values;
+        }
         return Ok(output.to_string());
     }
     let mut page = Page::new(output, "hasil", budget)?;
@@ -1398,7 +1453,156 @@ fn query(
         }
         append_sql_row(&mut page, row, width)?;
     }
+    drop(result);
+    drop(statement);
+    if filtered
+        && !page.truncated
+        && matched_nothing(&page.items, counting)
+        && let Some(values) = filter_values(&db, &text_columns, page.remaining.min(HINT_BYTES))
+    {
+        page.output["nilai_kolom"] = values;
+    }
     Ok(page.finish())
+}
+
+/// Nilai teks per kolom yang disertakan saat saringan kosong, berapa kolom paling banyak, dan
+/// ukuran JSON paling besar untuk daftar itu.
+const FILTER_VALUES: usize = 15;
+const FILTER_COLUMNS: usize = 3;
+const HINT_BYTES: usize = 2048;
+/// Pesan gagal menyimpan hasil kosong lebih pendek, karena dikirim apa adanya sebagai hasil tool.
+const SAVE_HINT_BYTES: usize = 1024;
+/// Hasil kosong atau 0 belum tentu berarti saringan tidak menemukan baris (misalnya COUNT atas
+/// kolom yang kosong), jadi catatannya bersyarat.
+const HINT_NOTE: &str = "Hasilnya kosong atau 0. Kalau itu karena saringan tidak menemukan baris, ini nilai teks yang ada di kolom yang dibaca query, terbanyak dulu: sebutkan ke user dan tawarkan saringan yang cocok, jangan hanya menjawab 0.";
+
+/// Teks SQL tanpa string, identifier berkutip, dan komentar, supaya kata kunci di dalamnya
+/// (misalnya 'where' sebagai nilai) tidak ikut terhitung.
+fn sql_words(sql: &str) -> String {
+    let mut out = String::with_capacity(sql.len());
+    let mut chars = sql.chars().peekable();
+    while let Some(c) = chars.next() {
+        match c {
+            '\'' | '"' | '`' => {
+                while let Some(d) = chars.next() {
+                    if d == c {
+                        if chars.peek() == Some(&c) {
+                            chars.next();
+                        } else {
+                            break;
+                        }
+                    }
+                }
+                out.push(' ');
+            }
+            '[' => {
+                for d in chars.by_ref() {
+                    if d == ']' {
+                        break;
+                    }
+                }
+                out.push(' ');
+            }
+            '-' if chars.peek() == Some(&'-') => {
+                for d in chars.by_ref() {
+                    if d == '\n' {
+                        break;
+                    }
+                }
+                out.push(' ');
+            }
+            '/' if chars.peek() == Some(&'*') => {
+                chars.next();
+                let mut previous = ' ';
+                for d in chars.by_ref() {
+                    if previous == '*' && d == '/' {
+                        break;
+                    }
+                    previous = d;
+                }
+                out.push(' ');
+            }
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
+/// Saringan tidak menemukan baris: hasilnya kosong, atau satu baris hitungan berisi 0 (COUNT atas
+/// baris yang tidak ada, boleh bersama NULL dari SUM dan sejenisnya). Jumlah yang kebetulan 0 dari
+/// baris yang ada tidak dihitung.
+fn matched_nothing(items: &[Value], counting: bool) -> bool {
+    match items {
+        [] => true,
+        [row] => {
+            counting
+                && row.as_array().is_some_and(|cells| {
+                    cells.iter().any(|cell| cell.as_i64() == Some(0))
+                        && cells
+                            .iter()
+                            .all(|cell| cell.is_null() || cell.as_i64() == Some(0))
+                })
+        }
+        _ => false,
+    }
+}
+
+/// Saringan yang tidak menemukan apa pun sering salah menebak isi kolom (misalnya Status = 'OK'
+/// padahal isinya 'DITUNDA' atau 'KOREKSI'). Nilai teks yang ada di kolom yang dibaca query
+/// disertakan, terbanyak dulu, supaya model bisa menyebutnya dan menawarkan saringan yang cocok.
+fn filter_values(db: &Connection, letters: &[String], limit: usize) -> Option<Value> {
+    let mut used = HINT_NOTE.len() + 40;
+    let mut columns = serde_json::Map::new();
+    for letter in letters.iter().take(FILTER_COLUMNS) {
+        // Daftar dan jumlah nilai berbedanya dari satu query, jadi keduanya selalu konsisten. Query
+        // yang gagal atau dihentikan batas kerja SQLite membuat kolom itu dilewati seluruhnya.
+        let Ok(mut statement) = db.prepare(&format!(
+            "SELECT v, c, COUNT(*) OVER () FROM (SELECT \"{letter}\" AS v, COUNT(*) AS c FROM data \
+             WHERE typeof(\"{letter}\") = 'text' GROUP BY 1) ORDER BY c DESC, v LIMIT {FILTER_VALUES}"
+        )) else {
+            continue;
+        };
+        let rows = statement
+            .query_map([], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, i64>(1)?,
+                    row.get::<_, i64>(2)?,
+                ))
+            })
+            .and_then(Iterator::collect::<Result<Vec<_>, _>>);
+        let Ok(rows) = rows else {
+            continue;
+        };
+        let Some(&(_, _, distinct)) = rows.first() else {
+            continue;
+        };
+        let mut size = letter.len() + 60;
+        let mut values = Vec::new();
+        for (text, count, _) in rows {
+            let mut chars = text.chars();
+            let mut short: String = chars.by_ref().take(60).collect();
+            if chars.next().is_some() {
+                short.push('…');
+            }
+            let item = json!([short, count]);
+            let item_size = item.to_string().len() + 1;
+            if used + size + item_size > limit {
+                break;
+            }
+            size += item_size;
+            values.push(item);
+        }
+        if values.is_empty() {
+            break;
+        }
+        used += size;
+        columns.insert(
+            letter.clone(),
+            json!({ "nilai": values, "jumlah_nilai_berbeda": distinct }),
+        );
+    }
+    (!columns.is_empty()).then(|| json!({ "catatan": HINT_NOTE, "kolom": columns }))
 }
 
 fn prepare_select<'a>(db: &'a Connection, sql: &str) -> Result<rusqlite::Statement<'a>, String> {
@@ -1583,7 +1787,7 @@ fn aggregate_error(error: Error, columns: &[(&String, &Counts)]) -> String {
         )
     };
     format!(
-        "SUM, AVG, atau TOTAL menerima {count} nilai bukan angka.{location} Samng dengan typeof(A) IN ('integer','real') dan ganti A dengan kolom atau ekspresi yang dihitung."
+        "SUM, AVG, atau TOTAL menerima {count} nilai bukan angka.{location} Saring dengan typeof(A) IN ('integer','real') dan ganti A dengan kolom atau ekspresi yang dihitung."
     )
 }
 
@@ -2741,5 +2945,122 @@ mod tests {
             "Hitung 7.000 × 47 dari XLSX sintetis: {:?}",
             start.elapsed()
         );
+    }
+
+    #[test]
+    fn empty_text_filter_lists_the_values_in_the_column() {
+        let mut book = Workbook::new();
+        let sheet = book.add_worksheet().set_name("Rekap A").unwrap();
+        sheet.write(0, 0, "Status").unwrap();
+        sheet.write(0, 1, "Jumlah").unwrap();
+        for row in 1..=6 {
+            let status = if row % 3 == 0 { "KOREKSI" } else { "DITUNDA" };
+            sheet.write(row, 0, status).unwrap();
+            sheet.write(row, 1, row).unwrap();
+        }
+        let bytes = book.save_to_buffer().unwrap();
+        let request = |sql: &str| {
+            let mut request = options(Some(sql));
+            // Nama dari catatan fokus Excel Online ("Worksheet <nama>") tetap menemukan sheetnya.
+            request.sheet = Some("Worksheet Rekap A".into());
+            request
+        };
+
+        let empty = result(
+            "xlsx",
+            &bytes,
+            request("SELECT COUNT(*) FROM data WHERE A = 'OK'"),
+        );
+        assert_eq!(empty["hasil"], json!([[0]]));
+        let values = &empty["nilai_kolom"]["kolom"]["A"];
+        assert_eq!(values["nilai"], json!([["DITUNDA", 4], ["KOREKSI", 2]]));
+        assert_eq!(values["jumlah_nilai_berbeda"], 2);
+
+        let rows = result("xlsx", &bytes, request("SELECT * FROM data WHERE A = 'OK'"));
+        assert_eq!(rows["hasil"], json!([]));
+        assert!(rows["nilai_kolom"]["kolom"]["A"].is_object());
+
+        // Saringan yang menemukan baris, query tanpa saringan, dan saringan angka tidak membawa daftar.
+        for sql in [
+            "SELECT COUNT(*) FROM data WHERE A = 'KOREKSI'",
+            "SELECT COUNT(*) FROM data",
+        ] {
+            assert!(
+                result("xlsx", &bytes, request(sql))["nilai_kolom"].is_null(),
+                "{sql}"
+            );
+        }
+        let numeric = result(
+            "xlsx",
+            &bytes,
+            request("SELECT COUNT(*) FROM data WHERE B > 100"),
+        );
+        assert_eq!(numeric["hasil"], json!([[0]]));
+        assert!(numeric["nilai_kolom"].is_null());
+
+        // Menyimpan hasil saringan kosong ikut membawa daftar nilainya.
+        let mut save = request("SELECT * FROM data WHERE A = 'OK'");
+        save.simpan = Some("Status OK.xlsx".into());
+        let saved = result("xlsx", &bytes, save);
+        assert_eq!(saved["simpan"]["baris"], json!([]));
+        assert!(saved["nilai_kolom"]["kolom"]["A"].is_object());
+
+        // Jumlah yang kebetulan 0 dari baris yang ada, kata kunci di dalam string, dan hasil yang
+        // terpotong anggaran bukan tanda saringan kosong.
+        for sql in [
+            "SELECT SUM(B) - 21 FROM data WHERE A IN ('DITUNDA', 'KOREKSI')",
+            "SELECT A, 'where' AS kata FROM data LIMIT 0",
+            "SELECT A FROM data LIMIT 0 -- WHERE A = 'OK'",
+        ] {
+            assert!(
+                result("xlsx", &bytes, request(sql))["nilai_kolom"].is_null(),
+                "{sql}"
+            );
+        }
+        // Anggaran sempit membatasi daftar nilai, bukan membuat hasil rusak.
+        let mut tight = request("SELECT COUNT(*) FROM data WHERE A = 'OK'");
+        tight.budget = 900;
+        let tight = calculate("xlsx", &bytes, tight, false).unwrap();
+        assert!(tight.len() <= 900, "{} byte", tight.len());
+        let tight: Value = serde_json::from_str(&tight).unwrap();
+        assert_eq!(tight["hasil"], json!([[0]]));
+    }
+
+    #[test]
+    fn combined_sheets_do_not_list_values_from_outside_the_filter() {
+        let mut book = Workbook::new();
+        for name in ["Rekap A", "Rekap B"] {
+            let sheet = book.add_worksheet().set_name(name).unwrap();
+            sheet.write(0, 0, "Status").unwrap();
+            sheet.write(1, 0, name).unwrap();
+        }
+        let bytes = book.save_to_buffer().unwrap();
+        let mut request = options(Some(
+            "SELECT COUNT(*) FROM data WHERE sheet = 'Rekap A' AND A = 'OK'",
+        ));
+        request.sheet = Some("*".into());
+        let output = result("xlsx", &bytes, request);
+        assert_eq!(output["hasil"], json!([[0]]));
+        assert!(output["nilai_kolom"].is_null());
+    }
+
+    #[test]
+    fn a_sheet_literally_named_worksheet_is_still_found_by_its_full_name() {
+        let mut book = Workbook::new();
+        for name in ["Worksheet A", "A"] {
+            let sheet = book.add_worksheet().set_name(name).unwrap();
+            sheet.write(0, 0, "Nilai").unwrap();
+            sheet.write(1, 0, if name == "A" { 1 } else { 2 }).unwrap();
+        }
+        let bytes = book.save_to_buffer().unwrap();
+        for (requested, expected) in [("Worksheet A", 2), ("A", 1)] {
+            let mut request = options(Some("SELECT SUM(A) FROM data"));
+            request.sheet = Some(requested.into());
+            assert_eq!(
+                result("xlsx", &bytes, request)["hasil"],
+                json!([[expected]]),
+                "{requested}"
+            );
+        }
     }
 }

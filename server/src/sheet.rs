@@ -202,7 +202,7 @@ pub fn to_text(sheets: &[Sheet], max_chars: usize) -> (String, bool) {
                     w.loose = staggered;
                     w.block(start, &rows);
                     if w.out.full {
-                        return (out.text, true);
+                        return (drop_empty_columns(&out.text), true);
                     }
                 }
             }
@@ -217,7 +217,86 @@ pub fn to_text(sheets: &[Sheet], max_chars: usize) -> (String, bool) {
         }
     }
     let full = out.full;
-    (out.text, full)
+    (drop_empty_columns(&out.text), full)
+}
+
+/// Kolom yang kosong di setiap baris satu tabel markdown, termasuk kepalanya, dibuang:
+/// kolom itu tidak membawa isi, hanya `|` dan spasi. Tabel di sini adalah baris `| … |`
+/// berurutan dengan jumlah sel yang sama. Kolom berkepala tetap ditulis walau isinya kosong
+/// semua, dan tabel yang selnya tidak bisa dibaca pasti dibiarkan apa adanya.
+fn drop_empty_columns(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut run: Vec<&str> = Vec::new();
+    for line in text.split_inclusive('\n') {
+        let row = line.strip_suffix('\n').unwrap_or(line);
+        if row.len() >= 4 && row.starts_with("| ") && row.ends_with(" |") {
+            run.push(line);
+            continue;
+        }
+        write_compact(&mut out, &run);
+        run.clear();
+        out.push_str(line);
+    }
+    write_compact(&mut out, &run);
+    out
+}
+
+/// Sel satu baris `| a | b |` apa adanya (`\` meng-escape karakter sesudahnya), atau `None`
+/// kalau bentuknya bukan keluaran `markdown_row`.
+fn row_cells(row: &str) -> Option<Vec<&str>> {
+    let inner = row.strip_prefix('|')?;
+    let mut cells = Vec::new();
+    let mut start = 0;
+    let mut escaped = false;
+    for (i, ch) in inner.char_indices() {
+        match ch {
+            _ if escaped => escaped = false,
+            '\\' => escaped = true,
+            '|' => {
+                let cell = inner[start..i].strip_prefix(' ')?.strip_suffix(' ')?;
+                cells.push(cell);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    (start == inner.len() && !cells.is_empty()).then_some(cells)
+}
+
+/// `run`: baris tabel berurutan, masing-masing dengan `\n`-nya (kalau ada).
+fn write_compact(out: &mut String, run: &[&str]) {
+    let rows: Option<Vec<Vec<&str>>> = run
+        .iter()
+        .map(|line| row_cells(line.strip_suffix('\n').unwrap_or(line)))
+        .collect();
+    let width = rows
+        .as_ref()
+        .and_then(|rows| rows.first())
+        .map_or(0, Vec::len);
+    let keep: Vec<bool> = match &rows {
+        Some(rows) if rows.iter().all(|r| r.len() == width) => (0..width)
+            .map(|c| {
+                rows.iter()
+                    .any(|r| !r.iter().all(|&v| v == "---") && !r[c].is_empty())
+            })
+            .collect(),
+        _ => Vec::new(),
+    };
+    let (Some(rows), true) = (rows, keep.contains(&false) && keep.contains(&true)) else {
+        out.extend(run.iter().copied());
+        return;
+    };
+    for (row, line) in rows.iter().zip(run) {
+        out.push('|');
+        for (cell, _) in row.iter().zip(&keep).filter(|(_, k)| **k) {
+            out.push(' ');
+            out.push_str(cell);
+            out.push_str(" |");
+        }
+        if line.ends_with('\n') {
+            out.push('\n');
+        }
+    }
 }
 
 /// Teks keluaran dengan batas jumlah karakter (bukan byte).
@@ -2120,7 +2199,7 @@ impl SheetWriter<'_> {
                     })))
                 || (text_block && !text_period));
         // Label (bukan periode) yang diikuti kepala berbeda, di susunan kolom tabel di atasnya:
-        // bisa bagian baru, bisa record (`Bolt |` lalu `Elbow | Pass | Bob`). Tidak jelas, jadi
+        // bisa bagian baru, bisa record (`Bolt |` lalu `Hinge | Pass | Bob`). Tidak jelas, jadi
         // baris-barisnya data tanpa kepala dan tanpa label.
         let ambiguous_lead = aligned
             && lead > 0
@@ -2261,7 +2340,7 @@ impl SheetWriter<'_> {
             labels.clear();
         }
         // Blok tanpa label dengan susunan kolom yang sama seperti tabel di atasnya, diawali baris
-        // mirip kepala yang berbeda: bisa tabel baru, bisa record teks (`Elbow | Pass | Bob`).
+        // mirip kepala yang berbeda: bisa tabel baru, bisa record teks (`Hinge | Pass | Bob`).
         // Tidak bisa dibedakan dengan aman, jadi blok ini tanpa kepala. Kalau tepat di atasnya
         // ada label sendiri (periode berikutnya), kepala baru tetap boleh.
         let ambiguous_start = !records
@@ -2443,7 +2522,7 @@ impl SheetWriter<'_> {
                     // Bagian baru dengan kepala baru yang terbukti ("Dispatch" lalu
                     // "Month | Hours"), hanya sebelum ada data di tabel ini. Di tengah tabel yang
                     // sudah berisi data, label dan kepala baru bisa saja record (`Bolt |` lalu
-                    // `Elbow | Pass | Bob`), jadi diperlakukan sebagai kasus tidak jelas di bawah.
+                    // `Hinge | Pass | Bob`), jadi diperlakukan sebagai kasus tidak jelas di bawah.
                     // Label lama hanya diwarisi kalau label pertama sejenis dengan label di
                     // tingkat yang sama; kalau tidak, diganti seluruhnya.
                     *labels = match labels.len().checked_sub(new.len()) {
@@ -2527,7 +2606,7 @@ impl SheetWriter<'_> {
                 headed = false;
             }
             // Baris mirip kepala yang berbeda di tengah tabel: bisa tabel lain yang menempel
-            // tanpa baris kosong, bisa record teks (`Elbow | Pass | Bob`). Keduanya tidak bisa
+            // tanpa baris kosong, bisa record teks (`Hinge | Pass | Bob`). Keduanya tidak bisa
             // dibedakan dengan aman, jadi kepala lama dan label lama dibuang, dan tidak ada
             // kepala baru yang dipakai di tengah tabel. Pengecualian: identitas di kolom
             // pertama sejenis dengan baris di atas/bawahnya (`S-5` setelah `S-4`), yang jelas
@@ -2768,6 +2847,46 @@ mod tests {
     }
 
     #[test]
+    fn columns_empty_in_every_row_are_dropped() {
+        let cases = [
+            (
+                "| A |  | B |\n| --- | --- | --- |\n| 1 |  | 2 |\n|  |  | 3 |\n",
+                "| A | B |\n| --- | --- |\n| 1 | 2 |\n|  | 3 |\n",
+            ),
+            // Kolom berkepala tetap ada walau isinya kosong semua.
+            (
+                "| A | Note |\n| --- | --- |\n| 1 |  |\n",
+                "| A | Note |\n| --- | --- |\n| 1 |  |\n",
+            ),
+            // `\|` dan `\---` adalah isi sel, bukan batas sel atau pemisah kepala.
+            ("| a\\|b |  |\n| \\--- |  |\n", "| a\\|b |\n| \\--- |\n"),
+            // Jumlah sel berbeda: bukan satu tabel yang pasti, dibiarkan.
+            ("| a |  |\n| b |\n", "| a |  |\n| b |\n"),
+            // Teks di antara tabel memisahkan tabelnya.
+            ("| a |  |\nteks\n|  | b |\n", "| a |\nteks\n| b |\n"),
+            ("## S\n\n| a |  |", "## S\n\n| a |"),
+        ];
+        for (input, want) in cases {
+            assert_eq!(drop_empty_columns(input), want, "{input}");
+        }
+    }
+
+    #[test]
+    fn sheet_text_has_no_column_that_is_empty_in_every_row() {
+        let t = text(
+            "Stock",
+            &[
+                &["Item", "", "Qty", "Unit", ""],
+                &["Bolt", "", "12", "pcs", ""],
+                &["Nut", "", "7", "pcs", ""],
+                &["Plate", "", "3", "pcs", ""],
+            ],
+        );
+        assert!(t.contains("Bolt") && t.contains("Plate"), "{t}");
+        assert!(!t.contains("|  |"), "{t}");
+    }
+
+    #[test]
     fn side_by_side_tables_get_their_own_labels_and_headers() {
         let t = text(
             "PCS per JAM",
@@ -2812,7 +2931,7 @@ mod tests {
         );
         assert_eq!(
             t,
-            "## Stok\n\n## Stok\n| Code |  | Qty |\n| P-001 |  | 12 |\n| P-002 |  | 7 |\n\n"
+            "## Stok\n\n## Stok\n| Code | Qty |\n| P-001 | 12 |\n| P-002 | 7 |\n\n"
         );
         let t = text(
             "Review",
@@ -2823,10 +2942,10 @@ mod tests {
             ],
         );
         assert!(
-            t.contains("| Sample | Part |  | Diameter | Hardness |\n| --- |"),
+            t.contains("| Sample | Part | Diameter | Hardness |\n| --- |"),
             "{t}"
         );
-        assert!(t.contains("| S-1 | Widget |  | 60.5 | 210 |\n"), "{t}");
+        assert!(t.contains("| S-1 | Widget | 60.5 | 210 |\n"), "{t}");
     }
 
     /// Baris-baris ini harus ada berurutan dan tidak ada kepala tabel sama sekali.
@@ -2859,15 +2978,15 @@ mod tests {
             "Review",
             &[
                 &["Sample", "", "Result", ""],
-                &["Elbow", "Galvanized", "Pass", "Visual only"],
-                &["Tee", "Plain", "Fail", "Crack"],
+                &["Hinge", "Powdercoat", "Pass", "Visual only"],
+                &["Pin", "Plain", "Fail", "Crack"],
             ],
         );
         assert_plain(
             &t,
             &[
                 "| Sample |  | Result |  |",
-                "| Elbow | Galvanized | Pass | Visual only |",
+                "| Hinge | Powdercoat | Pass | Visual only |",
             ],
         );
         // Formulir di atas tabel: tidak ada kepala yang salah.
@@ -2946,7 +3065,7 @@ mod tests {
             "{t}"
         );
         // Bagian lain dengan kepala berbeda di tengah tabel: tidak bisa dibedakan dari record
-        // (`Bolt |` lalu `Elbow | Pass | Bob`), jadi label dan kepala lama dibuang dan tidak ada
+        // (`Bolt |` lalu `Hinge | Pass | Bob`), jadi label dan kepala lama dibuang dan tidak ada
         // kepala baru; data tetap utuh.
         let t = text(
             "Prod",
@@ -3304,12 +3423,12 @@ mod tests {
         // Record teks Review tidak pernah jadi kepala.
         let mut rows: Vec<Vec<&str>> = vec![vec!["Item", "Reading", "Inspector"]];
         rows.extend((0..10).map(|_| vec!["Module", "60.5", "Ann"]));
-        rows.push(vec!["Elbow", "Pass", "Bob"]);
-        rows.push(vec!["Tee", "60.4", "Carol"]);
+        rows.push(vec!["Hinge", "Pass", "Bob"]);
+        rows.push(vec!["Pin", "60.4", "Carol"]);
         let rows: Vec<&[&str]> = rows.iter().map(Vec::as_slice).collect();
         let t = text("Review", &rows);
-        assert!(!t.contains("| Elbow | Pass | Bob |\n| --- |"), "{t}");
-        assert!(!after(&t, "| Elbow |").contains("| --- |"), "{t}");
+        assert!(!t.contains("| Hinge | Pass | Bob |\n| --- |"), "{t}");
+        assert!(!after(&t, "| Hinge |").contains("| --- |"), "{t}");
         // Tabel menempel yang lebih sempit: kepala lebar lama tidak terbawa.
         let mut rows: Vec<Vec<&str>> = vec![vec!["Sample", "OD", "Wall", "Length"]];
         rows.extend((0..10).map(|_| vec!["S-1", "60.5", "2.3", "6000"]));
@@ -3318,7 +3437,7 @@ mod tests {
         let rows: Vec<&[&str]> = rows.iter().map(Vec::as_slice).collect();
         let t = text("Review", &rows);
         assert!(
-            after(&t, "| Machine |").starts_with("| Machine | Hours |  |  |\n| Stasiun"),
+            after(&t, "| Machine |").starts_with("| Machine | Hours |\n| Stasiun"),
             "{t}"
         );
         assert!(t.contains("\n## Review\n| Machine |"), "{t}");
@@ -3394,7 +3513,7 @@ mod tests {
             ],
         );
         assert!(!t.contains("› Bolt"), "{t}");
-        assert!(t.contains("| Bolt |  |"), "{t}");
+        assert!(t.contains("| Bolt |\n"), "{t}");
         assert!(t.ends_with("| Nut | 12 |\n\n"), "{t}");
     }
 
@@ -3407,13 +3526,13 @@ mod tests {
                 &["Item", "Reading", "Inspector"],
                 &["Module", "60.5", "Ann"],
                 &["", "", ""],
-                &["Elbow", "Pass", "Bob"],
-                &["Tee", "60.4", "Carol"],
+                &["Hinge", "Pass", "Bob"],
+                &["Pin", "60.4", "Carol"],
             ],
         );
-        assert!(!t.contains("| Elbow | Pass | Bob |\n| --- |"), "{t}");
+        assert!(!t.contains("| Hinge | Pass | Bob |\n| --- |"), "{t}");
         assert!(
-            t.contains("| Elbow | Pass | Bob |\n| Tee | 60.4 | Carol |"),
+            t.contains("| Hinge | Pass | Bob |\n| Pin | 60.4 | Carol |"),
             "{t}"
         );
         // Teks di kolom dalam membuang label lama dan tetap sejajar.
@@ -3461,12 +3580,12 @@ mod tests {
                 &["Item", "Reading", "Inspector", "Note"],
                 &["Module", "60.5", "Ann", "ok"],
                 &["", "", "", ""],
-                &["Elbow", "Pass", "Bob", ""],
-                &["Tee", "60.4", "Carol", ""],
+                &["Hinge", "Pass", "Bob", ""],
+                &["Pin", "60.4", "Carol", ""],
             ],
         );
-        assert!(!t.contains("| Elbow | Pass | Bob |  |\n| --- |"), "{t}");
-        assert!(t.contains("| Elbow | Pass | Bob |  |"), "{t}");
+        assert!(!t.contains("| Hinge | Pass | Bob |\n| --- |"), "{t}");
+        assert!(t.contains("| Hinge | Pass | Bob |\n"), "{t}");
         // Record jarang lalu record teks: bukan label dan bukan kepala, mid-table maupun setelah
         // baris kosong.
         for blank in [false, true] {
@@ -3476,12 +3595,12 @@ mod tests {
                 rows.push(vec!["", "", ""]);
             }
             rows.push(vec!["Bolt", "", ""]);
-            rows.push(vec!["Elbow", "Pass", "Bob"]);
-            rows.push(vec!["Tee", "60.4", "Carol"]);
+            rows.push(vec!["Hinge", "Pass", "Bob"]);
+            rows.push(vec!["Pin", "60.4", "Carol"]);
             let rows: Vec<&[&str]> = rows.iter().map(Vec::as_slice).collect();
             let t = text("Review", &rows);
             assert!(!t.contains("› Bolt"), "{t}");
-            assert!(!t.contains("| Elbow | Pass | Bob |\n| --- |"), "{t}");
+            assert!(!t.contains("| Hinge | Pass | Bob |\n| --- |"), "{t}");
             assert!(t.contains("| Bolt |  |  |"), "{t}");
         }
         // Judul di kolom dalam yang langsung diikuti data membuang label lama.
@@ -3511,14 +3630,14 @@ mod tests {
                 &["Module", "60.5", "ok", "Ann", "1"],
                 &["", "", "", "", ""],
                 &["Bolt", "", "", "Bob", ""],
-                &["Elbow", "Pass", "", "Carol", "Night"],
-                &["Tee", "60.4", "", "Dave", "2"],
+                &["Hinge", "Pass", "", "Carol", "Night"],
+                &["Pin", "60.4", "", "Dave", "2"],
             ],
         );
         assert!(!t.contains("› Bolt") && !t.contains("› Bob"), "{t}");
-        assert!(t.contains("| Bolt |  |  | Bob |  |"), "{t}");
-        assert!(t.contains("| Elbow | Pass |  | Carol | Night |"), "{t}");
-        assert!(!t.contains("| Elbow | Pass |\n| --- |"), "{t}");
+        assert!(t.contains("| Bolt |  | Bob |  |"), "{t}");
+        assert!(t.contains("| Hinge | Pass | Carol | Night |"), "{t}");
+        assert!(!t.contains("| Hinge | Pass |\n| --- |"), "{t}");
         // Label periode di kolom B membuang label FY lama.
         let t = text(
             "Prod",
@@ -3543,7 +3662,7 @@ mod tests {
                 &["Item", "Qty"],
                 &["Module", "10"],
                 &["", ""],
-                &["Elbow", "Hold"],
+                &["Hinge", "Hold"],
                 &["", ""],
                 &["Bolt", ""],
                 &["", ""],
@@ -3551,7 +3670,7 @@ mod tests {
             ],
         );
         assert!(!t.contains("› Bolt"), "{t}");
-        assert!(t.contains("| Bolt |  |"), "{t}");
+        assert!(t.contains("| Bolt |\n"), "{t}");
         // Formulir panjang dua kolom tidak jadi kepala tabel.
         let mut rows: Vec<Vec<&str>> = vec![vec!["Machine", "Stasiun"]];
         for k in [
@@ -3586,14 +3705,14 @@ mod tests {
                 &["Bolt", "", ""],
                 &["", "FY 2025", ""],
                 &["", "", ""],
-                &["Elbow", "60.2", "ok"],
+                &["Hinge", "60.2", "ok"],
             ],
         );
         assert!(!t.contains("› Bolt"), "{t}");
         assert!(!t.contains("Bolt › FY 2025"), "{t}");
         assert!(t.contains("| Bolt |  |  |"), "{t}");
         assert!(t.contains("|  | FY 2025 |  |"), "{t}");
-        assert!(t.contains("| Elbow | 60.2 | ok |"), "{t}");
+        assert!(t.contains("| Hinge | 60.2 | ok |"), "{t}");
         // Lanjutan tabel berdampingan tidak mewarisi label tabel kiri.
         let t = text(
             "Prod",
@@ -4109,7 +4228,7 @@ mod tests {
             ],
         );
         assert_eq!(t.matches("| Month | Output | Hours |").count(), 1, "{t}");
-        assert!(t.contains("| Date | 17 Nov 2026 |  |"), "{t}");
+        assert!(t.contains("| Date | 17 Nov 2026 |\n"), "{t}");
         // Spesifikasi di bawah daftar stok juga tidak.
         let t = text(
             "Stock",
@@ -4153,7 +4272,7 @@ mod tests {
             ],
         );
         assert_eq!(t.matches(head).count(), 1, "{t}");
-        assert!(t.contains("| Date | 17 Nov 2026 |  |"), "{t}");
+        assert!(t.contains("| Date | 17 Nov 2026 |\n"), "{t}");
         // Pergantian periode di tengah tabel lalu formulir: kepala tidak diulang di atasnya.
         let t = text(
             "Prod",
@@ -4167,7 +4286,7 @@ mod tests {
             ],
         );
         assert_eq!(t.matches(head).count(), 1, "{t}");
-        assert!(t.contains("| Date | 17 Nov 2025 |  |"), "{t}");
+        assert!(t.contains("| Date | 17 Nov 2025 |\n"), "{t}");
         // Lanjutan berisi "-" tidak menghapus syarat kolom angka: spesifikasi sesudahnya tidak
         // meminjam kepala.
         let t = text(
@@ -4237,7 +4356,7 @@ mod tests {
                 &["", "", ""],
                 &["", "Setup", ""],
                 &["", "", ""],
-                &["Coating", "Galvanized", "-"],
+                &["Coating", "Powdercoat", "-"],
                 &["Lubrication", "Manual", "-"],
             ],
         );
@@ -4333,7 +4452,7 @@ mod tests {
                 &["Nut", "7", "70"],
                 &["Total", "19 pcs", "190"],
                 &["", "", ""],
-                &["Coating", "Galvanized", "-"],
+                &["Coating", "Powdercoat", "-"],
                 &["Lubrication", "Manual", "-"],
             ],
         );
@@ -5289,7 +5408,7 @@ mod tests {
             ],
         );
         assert!(!t.contains("› Intake") && t.contains("Intake\n"), "{t}");
-        assert!(t.contains("| May | 80 | 7 |  | Nut | 7 | pcs |"), "{t}");
+        assert!(t.contains("| May | 80 | 7 | Nut | 7 | pcs |"), "{t}");
     }
 
     #[test]
@@ -5307,10 +5426,7 @@ mod tests {
                 &["S-002", "60.4", "2.1", "", "495", "250", "23"],
             ],
         );
-        assert!(
-            t.contains("| S-001 | 60.5 | 2.0 |  | 490 | 245 | 22 |"),
-            "{t}"
-        );
+        assert!(t.contains("| S-001 | 60.5 | 2.0 | 490 | 245 | 22 |"), "{t}");
         // Judul di akhir tabel stok sebelum baris kosong: data sesudahnya tidak memakai kepala
         // stok.
         let stock = "| Item | Qty | Unit |";
@@ -5404,7 +5520,7 @@ mod tests {
             ],
         );
         assert!(!t.contains("› Intake"), "{t}");
-        assert!(t.contains("| May | 80 | 7 |  | Nut | 7 | pcs |"), "{t}");
+        assert!(t.contains("| May | 80 | 7 | Nut | 7 | pcs |"), "{t}");
         // Judul grup di atas tabel Review lebar: hasil uji tetap bersama sampelnya.
         let t = text(
             "Review",
@@ -5415,10 +5531,7 @@ mod tests {
                 &["S-002", "60.4", "2.1", "", "495", "250", "23"],
             ],
         );
-        assert!(
-            t.contains("| S-001 | 60.5 | 2.0 |  | 490 | 245 | 22 |"),
-            "{t}"
-        );
+        assert!(t.contains("| S-001 | 60.5 | 2.0 | 490 | 245 | 22 |"), "{t}");
         // Nama barang berkode dengan kata judul tetap record jarang.
         let t = text(
             "Stock",
@@ -5467,10 +5580,7 @@ mod tests {
                     &row3,
                 ],
             );
-            assert!(
-                t.contains("| S-003 | 60.6 | 2.0 |  | 492 | 247 | 22 |"),
-                "{t}"
-            );
+            assert!(t.contains("| S-003 | 60.6 | 2.0 | 492 | 247 | 22 |"), "{t}");
         }
         // Judul dengan tahun di sel lain memutus kepala stok, dengan atau tanpa baris kosong.
         let stock = "| Item | Qty | Unit |";
@@ -5488,7 +5598,11 @@ mod tests {
             let t = text("Sheet", &grid);
             assert!(section_of(&t, "| Nut |").contains(stock), "{t}");
             assert!(!section_of(&t, "| May |").contains(stock), "{t}");
-            assert!(t.contains("| Production Report | 2026 |  |"), "{t}");
+            assert!(
+                t.contains("| Production Report | 2026 |\n")
+                    || t.contains("| Production Report | 2026 |  |\n"),
+                "{t}"
+            );
         }
         // Nama barang tanpa kode dengan kata sifat judul tetap record jarang.
         let t = text(
@@ -5550,7 +5664,7 @@ mod tests {
                 ],
             );
             assert!(
-                t.contains(&format!("| S-002 | 60.4 | 2.1 |  | {b} | 250 | 23 |")),
+                t.contains(&format!("| S-002 | 60.4 | 2.1 | {b} | 250 | 23 |")),
                 "{t}"
             );
         }
@@ -5585,7 +5699,7 @@ mod tests {
                 ],
             );
             assert!(
-                t.contains(&format!("| S-002 | 60.4 | 2.1 |  | {b} | 495 | 23 |")),
+                t.contains(&format!("| S-002 | 60.4 | 2.1 | {b} | 495 | 23 |")),
                 "{head}: {t}"
             );
         }
@@ -5612,7 +5726,7 @@ mod tests {
             !t.contains("› Raw Materials") && !t.contains("› Finished"),
             "{t}"
         );
-        assert!(t.contains("| 1002 | 8 | kg |  | 2002 | 45 | pcs |"), "{t}");
+        assert!(t.contains("| 1002 | 8 | kg | 2002 | 45 | pcs |"), "{t}");
         // Dua tabel berlabel dengan kepala sama tetap terpisah.
         let t = text(
             "Stok",
@@ -5686,7 +5800,7 @@ mod tests {
                 ],
             );
             assert!(
-                t.contains(&format!("| {b} | B | 3 |  | {d} | 495 | 23 |")),
+                t.contains(&format!("| {b} | B | 3 | {d} | 495 | 23 |")),
                 "{left}: {t}"
             );
         }
@@ -5719,7 +5833,7 @@ mod tests {
         );
         assert!(!t.contains("› Intake") && !t.contains("| --- |"), "{t}");
         assert!(
-            t.contains("| 2025-11-08 | A | 2 |  | 2025-11-09 | 495 | 23 |"),
+            t.contains("| 2025-11-08 | A | 2 | 2025-11-09 | 495 | 23 |"),
             "{t}"
         );
         // Blok bergeser dengan judul tertunda di atasnya dan judul periode di tengahnya: tanpa
@@ -5741,7 +5855,7 @@ mod tests {
         );
         assert!(!t.contains("› Intake") && !t.contains("| --- |"), "{t}");
         assert!(t.contains("Intake Report 2026"), "{t}");
-        assert!(t.contains("| Feb | 104 | 9 |  | Jun | 91 | 7 |"), "{t}");
+        assert!(t.contains("| Feb | 104 | 9 | Jun | 91 | 7 |"), "{t}");
         // Judul tertunda di atas blok gabungan dua tabel berkepala beda: tidak menaungi keduanya.
         let t = text(
             "Review",
@@ -5755,7 +5869,7 @@ mod tests {
             ],
         );
         assert!(!t.contains("› Intake"), "{t}");
-        assert!(t.contains("| May | 120 | 9 |  | May | 95 | 8 |"), "{t}");
+        assert!(t.contains("| May | 120 | 9 | May | 95 | 8 |"), "{t}");
         // Sel pertama blok bergeser tetap di kolomnya, bukan teks lepas yang mirip judul.
         let t = text(
             "Review",
@@ -5766,7 +5880,7 @@ mod tests {
                 &["May", "120", "9", "", "Apr", "90", "7"],
             ],
         );
-        assert!(t.contains("| # Intake |  |  |  |  |  |  |"), "{t}");
+        assert!(t.contains("\n| # Intake |  |"), "{t}");
         assert!(!t.lines().any(|l| l.starts_with("# ")), "{t}");
         // Judul di atas tabel kiri saja di blok gabungan sejajar: data di kolomnya, bukan label
         // kedua tabel.
@@ -5781,7 +5895,7 @@ mod tests {
         );
         assert!(!t.contains("› Intake"), "{t}");
         assert!(t.contains("\nIntake Production Report\n"), "{t}");
-        assert!(t.contains("| May | 120 | 9 |  | May | 95 | 8 |"), "{t}");
+        assert!(t.contains("| May | 120 | 9 | May | 95 | 8 |"), "{t}");
         let t = text(
             "Catatan",
             &[&["# Catatan shift"], &["Mesin 3 berhenti 10 menit"]],
@@ -6317,7 +6431,7 @@ mod tests {
         ));
         assert!(!is_subheader(
             &["Sample", "", "Result", ""],
-            &["Elbow", "Galvanized", "Pass", "Visual only"],
+            &["Hinge", "Powdercoat", "Pass", "Visual only"],
             None
         ));
         assert!(!is_subheader(

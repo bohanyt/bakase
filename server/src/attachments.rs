@@ -45,6 +45,13 @@ pub(crate) const MAX_CALC_BYTES: usize = 64 * MB;
 const MAX_SENT_BYTES: i64 = 25 * MB as i64;
 /// Lampiran yang sudah diunggah tapi belum dikirim, per user.
 const MAX_PENDING: i64 = 20;
+/// Total ukuran file per user: lampiran yang belum dikirim, yang sudah terkirim, dan file buatan
+/// Bakase, termasuk di percakapan yang sudah dihapus. Sekitar 80 PDF terbesar.
+const MAX_USER_BYTES: i64 = 2 * 1024 * 1024 * 1024;
+const QUOTA: files::Quota = files::Quota {
+    pending: MAX_PENDING,
+    bytes: MAX_USER_BYTES,
+};
 /// Teks hasil baca yang disimpan per lampiran.
 const MAX_FORMULA_LINES: usize = 200;
 const MAX_FORMULA_TEXT: usize = 15_000;
@@ -662,7 +669,7 @@ pub async fn read_cli(kind: &str) -> anyhow::Result<()> {
 /// Isi zip dibuka sungguhan (dibuang, hanya dihitung) dengan batas ukuran dan jumlah file di
 /// dalamnya, sebelum Xberg atau calamine membacanya ke memori. Zip bomb dan ukuran yang
 /// ditulis bohong berhenti di sini.
-fn check_zip(bytes: &[u8], kind: &str) -> Result<(), String> {
+pub(crate) fn check_zip(bytes: &[u8], kind: &str) -> Result<(), String> {
     use std::io::Read;
     let too_big = || {
         "Isi file ini terlalu besar setelah dibuka. Kecilkan atau pecah filenya, lalu lampirkan lagi.".to_string()
@@ -715,7 +722,7 @@ fn model_text(spec: &Value) -> String {
 
 /// Kotak sel setiap sheet .xlsx, dibaca sel demi sel tanpa membuat rentang. Xberg membuat
 /// rentang penuh untuk kotak sampai 100 juta sel, jadi kotak besar ditolak di sini.
-fn check_sheets(bytes: &[u8]) -> Result<(), String> {
+pub(crate) fn check_sheets(bytes: &[u8]) -> Result<(), String> {
     use calamine::{Reader, Xlsx};
 
     let mut book: Xlsx<_> =
@@ -765,7 +772,7 @@ fn check_sheets(bytes: &[u8]) -> Result<(), String> {
     Ok(())
 }
 
-fn worksheet_names(sheets: &[calamine::Sheet]) -> Vec<String> {
+pub(crate) fn worksheet_names(sheets: &[calamine::Sheet]) -> Vec<String> {
     sheets
         .iter()
         .filter(|sheet| sheet.typ == calamine::SheetType::WorkSheet)
@@ -1005,7 +1012,8 @@ fn xlsx_parts(package: &mut XlsxPackage<'_>) -> Result<XlsxParts, String> {
     );
     let mut relationships = HashMap::new();
     let (mut styles, mut theme) = (None, None);
-    package.visit(&format!("{base}_rels/{filename}.rels"), |event| {
+    let relationships_path = format!("{base}_rels/{filename}.rels");
+    package.visit(&relationships_path, |event| {
         if let XmlEvent::StartElement {
             name, attributes, ..
         } = event
@@ -1246,8 +1254,10 @@ pub async fn upload(
         return Err(too_big(group));
     }
     // Kuota dipesan dulu, sebelum isi file dibaca: unggahan paralel tidak bisa melewati batas,
-    // juga saat dua proses server berjalan bersamaan selama deploy.
-    let mut reserved = reserve(&state, user.id).await?;
+    // juga saat dua proses server berjalan bersamaan selama deploy. Tanpa Content-Length,
+    // pesanan memakai ukuran paling besar; ukuran sebenarnya dicatat saat file disimpan.
+    let size = declared.unwrap_or(max as u64);
+    let mut reserved = reserve(&state, user.id, size).await?;
     let bytes = match axum::body::to_bytes(body, max).await {
         Ok(bytes) => bytes,
         Err(_) => {
@@ -1300,9 +1310,13 @@ fn upload_target(headers: &HeaderMap) -> Result<(String, String, Group), ApiErro
     Ok((stem.to_string(), ext, group))
 }
 
-/// Memesan satu tempat lampiran yang belum dikirim. Penjaga pesanan dibuat sebelum memesan,
-/// jadi pesanan tetap dilepas kalau request batal saat memesan.
-async fn reserve(state: &Arc<AppState>, user_id: i64) -> Result<Reserved, ApiError> {
+/// Memesan satu tempat lampiran yang belum dikirim, berukuran `size` byte. Ditolak kalau disk
+/// data hampir penuh atau kuota user habis. Penjaga pesanan dibuat sebelum memesan, jadi
+/// pesanan tetap dilepas kalau request batal saat memesan.
+async fn reserve(state: &Arc<AppState>, user_id: i64, size: u64) -> Result<Reserved, ApiError> {
+    if !crate::disk::cukup(&state.files_dir, size) {
+        return Err(crate::disk::penuh(&state.files_dir));
+    }
     let reserved = Reserved {
         db: state.db.clone(),
         dir: state.files_dir.clone(),
@@ -1314,18 +1328,30 @@ async fn reserve(state: &Arc<AppState>, user_id: i64) -> Result<Reserved, ApiErr
     let got = files::reserve_pending(
         &state.db,
         user_id,
-        MAX_PENDING,
+        QUOTA,
+        i64::try_from(size).unwrap_or(i64::MAX),
         reserved.id.clone(),
         reserved.abandoned.clone(),
     )
     .await?;
-    if !got {
-        return Err(ApiError::new(
+    match got {
+        files::Reservation::Reserved => Ok(reserved),
+        files::Reservation::OverQuota => Err(over_quota()),
+        files::Reservation::TooMany | files::Reservation::Abandoned => Err(ApiError::new(
             StatusCode::TOO_MANY_REQUESTS,
             "Terlalu banyak lampiran yang belum dikirim. Kirim pesannya atau hapus sebagian lampiran dulu.",
-        ));
+        )),
     }
-    Ok(reserved)
+}
+
+fn over_quota() -> ApiError {
+    ApiError::new(
+        StatusCode::PAYLOAD_TOO_LARGE,
+        format!(
+            "Ruang lampiran Bakase di akun ini sudah penuh (batas {} GB). Simpan file di shared storage atau shared storage kantor, lalu hubungi IT kalau tetap perlu melampirkannya di sini.",
+            MAX_USER_BYTES >> 30
+        ),
+    )
 }
 
 /// Memeriksa, membaca, dan menyimpan isi file yang sudah utuh ke pesanan `reserved`.
@@ -1433,6 +1459,20 @@ pub async fn upload_part(
     if bytes.is_empty() || end > total {
         return Err(ApiError::bad_request(BAD_PART));
     }
+    // Sisa potongan dan file utuhnya harus muat tanpa memakan cadangan disk. Kuota user
+    // diperiksa sejak potongan pertama, supaya file yang pasti ditolak tidak diunggah sampai
+    // habis; pesanan di potongan terakhir tetap pemeriksa yang menentukan.
+    if !crate::disk::cukup(&state.files_dir, total.saturating_sub(offset)) {
+        return Err(crate::disk::penuh(&state.files_dir));
+    }
+    if offset == 0
+        && files::used_bytes(&state.db, user.id)
+            .await?
+            .saturating_add(i64::try_from(total).unwrap_or(i64::MAX))
+            > MAX_USER_BYTES
+    {
+        return Err(over_quota());
+    }
     let dir = parts_dir(&state.files_dir);
     let path = dir.join(format!("{}-{id}.part", user.id));
     if offset == 0 {
@@ -1487,7 +1527,7 @@ pub async fn upload_part(
     if whole.len() as u64 != total {
         return Err(ApiError::bad_request(BAD_PART));
     }
-    let reserved = reserve(&state, user.id).await?;
+    let reserved = reserve(&state, user.id, total).await?;
     store(
         &state,
         &stem,
@@ -1811,7 +1851,7 @@ fn document_part(
         format!("Lampiran \"{name}\" tidak memuat teks yang bisa dibaca.")
     } else if limit == 0 {
         let tool = if sample {
-            "Samng atau hitung dengan hitung_xlsx."
+            "Saring atau hitung dengan hitung_xlsx."
         } else {
             "Baca dengan read_attachment."
         };

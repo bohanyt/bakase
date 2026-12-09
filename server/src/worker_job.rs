@@ -46,6 +46,41 @@ impl WorkerJob {
 }
 
 #[cfg(windows)]
+impl WorkerJob {
+    /// Tanpa batas memori: proses anak (misalnya alat transkrip) ikut mati kalau handle ini
+    /// tertutup, termasuk saat server mati mendadak.
+    pub(crate) fn mati_bersama(child: &tokio::process::Child) -> anyhow::Result<Self> {
+        use windows_sys::Win32::System::JobObjects::{
+            AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+            SetInformationJobObject,
+        };
+        let process = child
+            .raw_handle()
+            .ok_or_else(|| anyhow::anyhow!("proses anak sudah selesai"))?;
+        // SAFETY: sama seperti `attach`, tanpa batas memori.
+        unsafe {
+            let job = Self(CreateJobObjectW(std::ptr::null(), std::ptr::null()));
+            anyhow::ensure!(!job.0.is_null(), "job object tidak bisa dibuat");
+            let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let set = SetInformationJobObject(
+                job.0,
+                JobObjectExtendedLimitInformation,
+                &info as *const _ as *const std::ffi::c_void,
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            );
+            anyhow::ensure!(set != 0, "job object tidak bisa diatur");
+            anyhow::ensure!(
+                AssignProcessToJobObject(job.0, process as _) != 0,
+                "proses anak tidak bisa masuk job object"
+            );
+            Ok(job)
+        }
+    }
+}
+
+#[cfg(windows)]
 impl Drop for WorkerJob {
     fn drop(&mut self) {
         // SAFETY: handle dari CreateJobObjectW, ditutup sekali.
@@ -61,6 +96,10 @@ pub(crate) struct WorkerJob;
 #[cfg(not(windows))]
 impl WorkerJob {
     pub(crate) fn attach(_child: &tokio::process::Child, _memory: usize) -> anyhow::Result<Self> {
+        Ok(Self)
+    }
+
+    pub(crate) fn mati_bersama(_child: &tokio::process::Child) -> anyhow::Result<Self> {
         Ok(Self)
     }
 }

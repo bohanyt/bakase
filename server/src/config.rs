@@ -17,12 +17,16 @@ pub struct Config {
     pub data_dir: PathBuf,
     pub azure: AzureConfig,
     #[serde(default)]
+    pub glpi: GlpiConfig,
+    #[serde(default)]
     pub auth: AuthConfig,
     /// Folder dokumen untuk pencarian, dibaca oleh `rag-hub-server ingest`.
     #[serde(default)]
     pub sources: Vec<SourceConfig>,
     pub makna: Option<MaknaConfig>,
     pub gambar: Option<GambarConfig>,
+    /// Transkrip rekaman rapat di aplikasi Laporan IT. Tanpa bagian ini rekaman ditolak.
+    pub transkrip: Option<TranskripConfig>,
     /// Pertanyaan tanpa login di halaman masuk.
     #[serde(default)]
     pub guest: GuestConfig,
@@ -41,6 +45,42 @@ pub struct Config {
     /// folder config.
     #[serde(skip)]
     pub drain_file: Option<PathBuf>,
+}
+
+/// Alat transkrip lokal untuk rekaman rapat. Semua jalur yang tidak diisi dicari di
+/// folder `alat` dengan susunan bawaan; jalur relatif juga dihitung dari folder itu.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct TranskripConfig {
+    pub alat: PathBuf,
+    pub ffmpeg: Option<PathBuf>,
+    pub ffprobe: Option<PathBuf>,
+    pub whisper: Option<PathBuf>,
+    pub model_whisper: Option<PathBuf>,
+    pub crispasr: Option<PathBuf>,
+    pub model_qwen: Option<PathBuf>,
+    /// Nama backend CrispASR untuk `model_qwen`, bawaan `qwen3-1.7b`.
+    pub backend_qwen: Option<String>,
+    pub vad: Option<PathBuf>,
+    /// Nomor GPU. Kosong berarti GPU bawaan alatnya.
+    pub gpu_whisper: Option<u32>,
+    pub gpu_qwen: Option<u32>,
+    /// Kode bahasa rapat, bawaan `id`.
+    pub bahasa: Option<String>,
+    pub thread: Option<u32>,
+}
+
+#[derive(Clone, Default, Deserialize)]
+pub struct GlpiConfig {
+    pub app_token: Option<String>,
+    /// GLPI dihubungi lewat browser user karena server tidak bisa menjangkaunya.
+    #[serde(default)]
+    pub lewat_browser: bool,
+}
+
+impl std::fmt::Debug for GlpiConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("GlpiConfig").finish_non_exhaustive()
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -213,6 +253,10 @@ pub struct AuthConfig {
     /// Lama sesi tanpa aktivitas sebelum harus masuk lagi.
     #[serde(default = "default_session_hours")]
     pub session_hours: i64,
+    /// Umur maksimum sesi sejak masuk, walaupun terus dipakai. Setelah itu user harus masuk
+    /// lagi, sehingga akun yang dinonaktifkan di Entra ikut terputus.
+    #[serde(default = "default_session_max_days")]
+    pub session_max_days: i64,
     /// Aktifkan kalau server diakses lewat HTTPS.
     #[serde(default)]
     pub secure_cookie: bool,
@@ -232,6 +276,16 @@ impl AuthConfig {
             .as_ref()
             .is_some_and(|m| m.enabled && m.pilot.is_empty())
     }
+
+    /// Umur maksimum sesi dalam detik, minimal satu hari.
+    pub fn session_max_age(&self) -> i64 {
+        self.session_max_days.max(1) * 86_400
+    }
+
+    /// Masa berlaku sesi dalam detik sejak aktivitas terakhir, tidak melebihi umur maksimum.
+    pub fn session_ttl(&self) -> i64 {
+        (self.session_hours * 3600).min(self.session_max_age())
+    }
 }
 
 impl Default for AuthConfig {
@@ -239,6 +293,7 @@ impl Default for AuthConfig {
         Self {
             email_domain: default_email_domain(),
             session_hours: default_session_hours(),
+            session_max_days: default_session_max_days(),
             secure_cookie: false,
             departments: default_departments(),
             extension_ids: Vec::new(),
@@ -268,15 +323,30 @@ fn default_email_domain() -> String {
 fn default_session_hours() -> i64 {
     24
 }
+fn default_session_max_days() -> i64 {
+    30
+}
 fn default_departments() -> Vec<String> {
     vec!["Umum".into()]
 }
 
 impl Config {
     pub fn load(path: &Path) -> Result<Self> {
+        Self::load_for_ingest(path, false)
+    }
+
+    pub fn load_for_ingest(path: &Path, tanpa_makna: bool) -> Result<Self> {
         let text = std::fs::read_to_string(path)
             .with_context(|| format!("tidak bisa membaca {}", path.display()))?;
-        let mut cfg: Config = toml::from_str(&text).context("config.toml tidak valid")?;
+        let mut cfg: Config = if tanpa_makna {
+            let mut table: toml::Table =
+                toml::from_str(&text).map_err(|_| anyhow::anyhow!("config.toml tidak valid"))?;
+            table.remove("makna");
+            table.try_into()
+        } else {
+            toml::from_str(&text)
+        }
+        .map_err(|_| anyhow::anyhow!("config.toml tidak valid"))?;
         if let Ok(key) = std::env::var("APP_AZURE_API_KEY") {
             cfg.azure.api_key = key;
         }
@@ -312,10 +382,27 @@ impl Config {
     }
 
     fn check_sources(&self) -> Result<()> {
+        anyhow::ensure!(
+            !self
+                .auth
+                .departments
+                .iter()
+                .any(|d| crate::acl::is_big_five(d)),
+            "Akses Big Five berasal dari impor ARCHIVE, bukan dari [auth].departments."
+        );
         let mut names = std::collections::HashSet::new();
         for source in &self.sources {
             let name = source.name.trim();
             anyhow::ensure!(!name.is_empty(), "ada [[sources]] tanpa nama");
+            let big_five_named = crate::acl::is_big_five(name);
+            let big_five_label = matches!(&source.visibility, Visibility::Departemen(departments)
+                if departments.iter().any(|d| crate::acl::is_big_five(d)));
+            let big_five_only = matches!(&source.visibility, Visibility::Departemen(departments)
+                if departments.len() == 1 && crate::acl::is_big_five(&departments[0]));
+            anyhow::ensure!(
+                !(big_five_named || big_five_label) || (big_five_named && big_five_only),
+                "Sumber Big Five harus memakai visibilitas departemen Big Five saja."
+            );
             anyhow::ensure!(
                 names.insert(name.to_lowercase()),
                 "nama sumber {name:?} dipakai lebih dari sekali"
@@ -354,6 +441,34 @@ impl Config {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ingest_without_makna_keeps_sources_and_config() {
+        let dir = std::env::temp_dir().join(format!("app-ingest-{}", rand::random::<u64>()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("config.toml");
+        let original = r#"
+data_dir = "../data"
+[azure]
+endpoint = "https://example.test"
+deployment = "uji"
+[makna]
+model = 42
+[[sources]]
+name = "Contoh"
+path = "sumber"
+visibility = { type = "admin" }
+"#;
+        std::fs::write(&path, original).unwrap();
+
+        assert!(Config::load(&path).is_err());
+        let cfg = Config::load_for_ingest(&path, true).unwrap();
+        assert!(cfg.makna.is_none());
+        assert_eq!(cfg.data_dir, dir.join("../data"));
+        assert_eq!(cfg.sources[0].path, dir.join("sumber"));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), original);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     #[test]
     fn relative_paths_follow_the_config_folder() {

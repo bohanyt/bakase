@@ -209,11 +209,16 @@ fn analyzer() -> TextAnalyzer {
         .build()
 }
 
+const BIG_FIVE_LABEL: &str = "dept:big five";
+
 /// Label hak akses di index: `umum`, `admin`, atau `dept:<nama>` per departemen.
 pub fn acl_labels(visibility: &Visibility) -> Vec<String> {
     match visibility {
         Visibility::Umum => vec!["umum".into()],
         Visibility::Admin => vec!["admin".into()],
+        Visibility::Departemen(list) if list.iter().any(|d| crate::acl::is_big_five(d)) => {
+            vec![BIG_FIVE_LABEL.into()]
+        }
         Visibility::Departemen(list) => list
             .iter()
             .map(|d| d.trim())
@@ -223,7 +228,7 @@ pub fn acl_labels(visibility: &Visibility) -> Vec<String> {
     }
 }
 
-/// Label yang boleh dibaca user, sama dengan aturan `acl::can_read`. `None` untuk admin.
+/// Label yang boleh dibaca user biasa. Admin diperiksa tersendiri untuk Big Five.
 fn readable_labels(user: &AuthUser) -> Option<Vec<String>> {
     if user.role == Role::Admin {
         return None;
@@ -788,22 +793,30 @@ impl DocIndex {
 
     /// `query` dibatasi ke potongan yang labelnya boleh dibaca `user`.
     fn readable(&self, query: Box<dyn Query>, user: &AuthUser) -> Box<dyn Query> {
-        let Some(labels) = readable_labels(user) else {
-            return query;
+        let (occur, labels) = match readable_labels(user) {
+            Some(labels) => (Occur::Must, labels),
+            None if !crate::acl::has_big_five(user) => {
+                (Occur::MustNot, vec![BIG_FIVE_LABEL.into()])
+            }
+            None => return query,
         };
         Box::new(BooleanQuery::new(vec![
             (Occur::Must, query),
-            (Occur::Must, self.with_labels(&labels)),
+            (occur, self.with_labels(&labels)),
         ]))
     }
 
     /// `query` dibatasi ke potongan yang labelnya TIDAK boleh dibaca `user`. `None` untuk
-    /// admin (semua boleh).
+    /// admin yang juga memiliki akses Big Five.
     fn refused_by(&self, query: Box<dyn Query>, user: &AuthUser) -> Option<Box<dyn Query>> {
-        let labels = readable_labels(user)?;
+        let (occur, labels) = match readable_labels(user) {
+            Some(labels) => (Occur::MustNot, labels),
+            None if !crate::acl::has_big_five(user) => (Occur::Must, vec![BIG_FIVE_LABEL.into()]),
+            None => return None,
+        };
         Some(Box::new(BooleanQuery::new(vec![
             (Occur::Must, query),
-            (Occur::MustNot, self.with_labels(&labels)),
+            (occur, self.with_labels(&labels)),
         ])))
     }
 
@@ -1517,7 +1530,7 @@ mod tests {
             &writer,
             1,
             &Visibility::Umum,
-            "Torsi baut flange 45 Nm.",
+            "Torsi baut engsel 45 Nm.",
         );
         add(
             &index,

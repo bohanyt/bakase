@@ -1,7 +1,7 @@
 //! Satu pertanyaan cepat tanpa login dari halaman masuk.
 //!
-//! Tanpa dokumen, tool, atau riwayat untuk model. Jalur dengan pemberitahuan arsip
-//! mencatat giliran tanpa identitas perangkat. Kuota tetap per perangkat dan total.
+//! Tanpa dokumen, tool, atau riwayat untuk model. Giliran dicatat di arsip IT tanpa identitas
+//! perangkat. Kuota tetap per perangkat dan total.
 
 use std::collections::HashMap;
 use std::convert::Infallible;
@@ -116,24 +116,9 @@ struct GuestRequest {
     message: String,
 }
 
-pub async fn chat(
-    State(state): State<Arc<AppState>>,
-    req: Request,
-) -> Result<Sse<impl futures::Stream<Item = Result<Event, Infallible>>>, ApiError> {
-    chat_impl(state, req, false).await
-}
-
 pub async fn archived_chat(
     State(state): State<Arc<AppState>>,
     req: Request,
-) -> Result<Sse<impl futures::Stream<Item = Result<Event, Infallible>>>, ApiError> {
-    chat_impl(state, req, true).await
-}
-
-async fn chat_impl(
-    state: Arc<AppState>,
-    req: Request,
-    archive_notice: bool,
 ) -> Result<Sse<impl futures::Stream<Item = Result<Event, Infallible>>>, ApiError> {
     if !state.guest.enabled {
         return Err(ApiError::new(
@@ -181,12 +166,8 @@ async fn chat_impl(
         }
     }
 
-    let (tx, mut rx) = tokio::sync::mpsc::channel::<Event>(64);
-    let mut trace = if archive_notice {
-        state.traces.guest(&message, state.llm.deployment())
-    } else {
-        turn_trace::Turn::default()
-    };
+    let (tx, rx) = tokio::sync::mpsc::channel::<Event>(64);
+    let mut trace = state.traces.guest(&message, state.llm.deployment());
     let request = state.llm.request(json!([{ "role": "user", "content": message }]), json!({
         "instructions": PROMPT, "reasoning": { "effort": EFFORT }, "max_output_tokens": MAX_OUTPUT_TOKENS,
     }), true);
@@ -231,12 +212,7 @@ async fn chat_impl(
         }
     });
 
-    let stream = async_stream::stream! {
-        while let Some(ev) = rx.recv().await {
-            yield Ok(ev);
-        }
-    };
-    Ok(Sse::new(stream).keep_alive(KeepAlive::default()))
+    Ok(Sse::new(crate::events(rx)).keep_alive(KeepAlive::default()))
 }
 
 const CLOSED: &str = "browser menutup koneksi";

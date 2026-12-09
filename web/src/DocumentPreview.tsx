@@ -5,7 +5,10 @@ import { attentionStatus, isSourceImage, sourcePreviewText, statusNote, type Doc
 import { FileIcon } from "./FileIcon";
 import { PreviewPanel } from "./FilePreview";
 import { ChunkText, DocumentText } from "./SourcePreview";
+import { isOfficeKind } from "./officeFrame";
+import { OfficePreview } from "./OfficePreview";
 import { ImagePreview, PdfPreview } from "./OriginalPreview";
+import { WorkbookPreview } from "./SheetPreview";
 
 type ChunkPage = {
   total: number;
@@ -13,6 +16,9 @@ type ChunkPage = {
   limit: number;
   chunks: { chunk_id: string; page: number | null; text: string }[];
 };
+
+/** File Excel yang bisa dibaca pratinjau per sheet di server (sama dengan `is_excel`). */
+const EXCEL_KINDS = new Set(["xlsx", "xlsm", "xls"]);
 
 /** Panel kanan di Sumber Data. */
 export function DocumentPreview({
@@ -36,6 +42,8 @@ export function DocumentPreview({
   const readable = doc.available && doc.chunks > 0;
   const url = `/api/documents/${doc.id}/file`;
   const original = doc.available && (doc.kind === "pdf" || isSourceImage(doc.kind));
+  // Excel tampil per sheet seperti lampiran; teks Bakase menjadi cadangan kalau file tidak terbaca.
+  const workbook = doc.available && EXCEL_KINDS.has(doc.kind);
 
   useEffect(() => {
     if (!readable) return;
@@ -72,6 +80,79 @@ export function DocumentPreview({
   // Halaman berikutnya sedang dimuat (belum gagal): tombol menunggu.
   const moving = data !== null && data.from !== from && !error;
 
+  const textView = (
+    <>
+      {doc.status !== "ok" && doc.status !== "vision" && doc.status !== "archive" && (
+        <p className="doc-note">
+          {doc.status === "salinan" ? (
+            <>
+              <strong>Salinan.</strong>{" "}
+              {doc.copy_of
+                ? `Isinya sama persis dengan "${doc.copy_of}". Bakase mencari isinya dari file itu, jadi isinya tidak muncul dua kali.`
+                : statusNote(doc.status)}
+            </>
+          ) : (
+            <>
+              <strong>{status?.label ?? "Belum terindeks"}.</strong> {statusNote(doc.status)}
+            </>
+          )}
+          {!doc.available && " File aslinya juga belum bisa diunduh dari sini."}
+        </p>
+      )}
+      {error && (
+        <p className="form-error doc-error">
+          {error}{" "}
+          <button type="button" className="text-btn" onClick={() => go(from)}>
+            Coba lagi
+          </button>
+        </p>
+      )}
+      {readable && !data && !error && <div className="loading">Memuat isi…</div>}
+      {data && shown === 0 && (
+        <p className="doc-note">Teks file ini belum bisa ditampilkan. Unduh file aslinya untuk melihat isinya.</p>
+      )}
+      {data && shown > 0 && (
+        <div className="chunk-view" ref={viewRef}>
+          {data.chunks.map((c) => (
+            <section key={c.chunk_id} className="doc-chunk">
+              <ChunkText kind={doc.kind} text={sourcePreviewText(c.text, doc.kind, doc.status, doc.sheet_count)} />
+            </section>
+          ))}
+        </div>
+      )}
+      {data && data.total > pageSize && (
+        <div className="doc-pager" aria-busy={moving}>
+          <button
+            type="button"
+            className="text-btn"
+            disabled={moving || data.from === 0}
+            onClick={() => go(Math.max(0, data.from - pageSize))}
+          >
+            <CaretLeftIcon size={15} /> Sebelumnya
+          </button>
+          <span aria-live="polite">
+            {moving ? "Memuat…" : `Bagian ${data.from + 1}–${data.from + shown} dari ${data.total}`}
+          </span>
+          <button
+            type="button"
+            className="text-btn"
+            disabled={moving || data.from + pageSize >= data.total}
+            onClick={() => go(data.from + pageSize)}
+          >
+            Berikutnya <CaretRightIcon size={15} />
+          </button>
+        </div>
+      )}
+      {readable && (
+        <p className="preview-note">
+          {doc.status === "archive"
+            ? "Ini teks hasil baca ARCHIVE, karena Bakase tidak bisa membaca file ini sendiri. Tampilan aslinya ada di file asli."
+            : "Ini teks yang dibaca Bakase dari file ini. Tampilan aslinya ada di file asli."}
+        </p>
+      )}
+    </>
+  );
+
   return (
     <PreviewPanel
       title={doc.display_title}
@@ -92,67 +173,11 @@ export function DocumentPreview({
         <PdfPreview docId={doc.id} title={doc.display_title} initialPage={1} pageCount={doc.pages} pageTexts={pageTexts} />
       ) : (
         <ImagePreview url={url} title={doc.display_title} fallback={imageText && <DocumentText text={imageText} kind={doc.kind} quoteSource={doc.display_title} />} />
-      ) : (
-        <>
-          {doc.status !== "ok" && doc.status !== "vision" && doc.status !== "archive" && (
-            <p className="doc-note">
-              <strong>{status?.label ?? "Belum terindeks"}.</strong> {statusNote(doc.status)}
-              {!doc.available && " File aslinya juga belum bisa diunduh dari sini."}
-            </p>
-          )}
-          {error && (
-            <p className="form-error doc-error">
-              {error}{" "}
-              <button type="button" className="text-btn" onClick={() => go(from)}>
-                Coba lagi
-              </button>
-            </p>
-          )}
-          {readable && !data && !error && <div className="loading">Memuat isi…</div>}
-          {data && shown === 0 && (
-            <p className="doc-note">Teks file ini belum bisa ditampilkan. Unduh file aslinya untuk melihat isinya.</p>
-          )}
-          {data && shown > 0 && (
-            <div className="chunk-view" ref={viewRef}>
-              {data.chunks.map((c) => (
-                <section key={c.chunk_id} className="doc-chunk">
-                  <ChunkText kind={doc.kind} text={sourcePreviewText(c.text, doc.kind, doc.status, doc.sheet_count)} />
-                </section>
-              ))}
-            </div>
-          )}
-          {data && data.total > pageSize && (
-            <div className="doc-pager" aria-busy={moving}>
-              <button
-                type="button"
-                className="text-btn"
-                disabled={moving || data.from === 0}
-                onClick={() => go(Math.max(0, data.from - pageSize))}
-              >
-                <CaretLeftIcon size={15} /> Sebelumnya
-              </button>
-              <span aria-live="polite">
-                {moving ? "Memuat…" : `Bagian ${data.from + 1}–${data.from + shown} dari ${data.total}`}
-              </span>
-              <button
-                type="button"
-                className="text-btn"
-                disabled={moving || data.from + pageSize >= data.total}
-                onClick={() => go(data.from + pageSize)}
-              >
-                Berikutnya <CaretRightIcon size={15} />
-              </button>
-            </div>
-          )}
-          {readable && (
-            <p className="preview-note">
-              {doc.status === "archive"
-                ? "Ini teks hasil baca ARCHIVE, karena Bakase tidak bisa membaca file ini sendiri. Tampilan aslinya ada di file asli."
-                : "Ini teks yang dibaca Bakase dari file ini. Tampilan aslinya ada di file asli."}
-            </p>
-          )}
-        </>
-      )}
+      ) : workbook ? (
+        <WorkbookPreview sheetUrl={`/api/documents/${doc.id}/sheet`} fileName={doc.display_title} fallback={textView} />
+      ) : doc.available && isOfficeKind(doc.kind) ? (
+        <OfficePreview url={url} kind={doc.kind} title={doc.display_title} fallback={textView} />
+      ) : textView}
     </PreviewPanel>
   );
 }

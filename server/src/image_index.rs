@@ -1,3 +1,4 @@
+mod audit;
 #[cfg(test)]
 mod bench;
 mod eg2;
@@ -26,7 +27,7 @@ pub(crate) use live::{Access, Live, Picture, SEARCH_DEADLINE, thumbnail_route};
 use rusqlite::{Connection, OpenFlags};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     fs::{self, File},
     panic::{AssertUnwindSafe, catch_unwind},
     path::{Path, PathBuf},
@@ -66,25 +67,31 @@ pub(crate) async fn readable_images(
 }
 
 const MAX_BATCH: usize = 2;
+const GROUPS: [&str; 5] = ["langsung", "docx", "pptx", "xlsx", "pdf"];
+/// File yang dibaca ulang oleh `--periksa` bila `--maks-file` tidak diisi.
+const AUDIT_READS: usize = 50;
 
 pub(crate) fn cli(args: Vec<String>) -> Result<()> {
     let mut args = args.iter().map(String::as_str);
-    let (mut gpu, mut batch, mut limit, mut config) = (false, 1, None, None);
+    let (mut gpu, mut batch, mut limit, mut config) = (false, None, None, None);
+    let (mut audit, mut retry) = (false, false);
     while let Some(arg) = args.next() {
         match arg {
             "--gpu" => gpu = true,
+            "--periksa" => audit = true,
+            "--ulang-gagal" => retry = true,
             "--batch" | "--maks-file" => {
                 let value = args
                     .next()
                     .and_then(|s| s.parse::<usize>().ok())
-                    .filter(|&n| n > 0)
+                    .filter(|&n| n > 0 || arg == "--maks-file")
                     .ok_or_else(|| anyhow!("{arg} harus bilangan bulat positif."))?;
                 if arg == "--batch" {
                     ensure!(
                         value <= MAX_BATCH,
                         "--batch gambar paling banyak {MAX_BATCH}."
                     );
-                    batch = value;
+                    batch = Some(value);
                 } else {
                     limit = Some(value);
                 }
@@ -99,6 +106,18 @@ pub(crate) fn cli(args: Vec<String>) -> Result<()> {
         println!("Indeks gambar nonaktif.");
         return Ok(());
     };
+    if audit {
+        ensure!(
+            !gpu && !retry && batch.is_none(),
+            "--periksa hanya membaca. Pakai sendiri atau dengan --maks-file."
+        );
+        return audit::run(cfg, limit.unwrap_or(AUDIT_READS));
+    }
+    ensure!(
+        limit != Some(0),
+        "--maks-file harus bilangan bulat positif."
+    );
+    let batch = batch.unwrap_or(1);
     ensure!(
         !gpu || cfg!(feature = "cuda"),
         "Build CUDA diperlukan untuk --gpu."
@@ -110,7 +129,7 @@ pub(crate) fn cli(args: Vec<String>) -> Result<()> {
         .ok_or_else(|| anyhow!("Isi gambar.ort_dylib atau ORT_DYLIB_PATH."))?;
     std::thread::Builder::new()
         .stack_size(16 * 1024 * 1024)
-        .spawn(move || run(&cfg, &dll, gpu, batch, limit))?
+        .spawn(move || run(&cfg, &dll, gpu, batch, limit, retry))?
         .join()
         .map_err(|_| {
             anyhow!("Pembaca gambar berhenti. Indeks yang sudah tersimpan dapat dilanjutkan.")
@@ -219,7 +238,29 @@ struct Target {
     kind: Kind,
 }
 
+/// Jumlah file di indeks teks yang tidak menjadi target, per (alasan, jenis file).
+type Skipped = BTreeMap<(&'static str, &'static str), usize>;
+
+fn file_group(relative: &str) -> &'static str {
+    let ext = relative.rsplit_once('.').map_or("", |(_, ext)| ext);
+    GROUPS[1..]
+        .iter()
+        .find(|group| ext.eq_ignore_ascii_case(group))
+        .copied()
+        .unwrap_or_else(|| {
+            if image::ImageFormat::from_extension(ext).is_some() {
+                GROUPS[0]
+            } else {
+                "lain"
+            }
+        })
+}
+
 fn targets(cfg: &Config) -> Result<Vec<Target>> {
+    Ok(scan(cfg)?.0)
+}
+
+fn scan(cfg: &Config) -> Result<(Vec<Target>, Skipped)> {
     let ingest_lock = ingest::open_ingest_lock(&cfg.data_dir)
         .map_err(|_| anyhow!("Kunci ingest gagal dibuka."))?;
     ingest_lock
@@ -232,8 +273,8 @@ fn targets(cfg: &Config) -> Result<Vec<Target>> {
     )
     .map_err(|_| anyhow!("Database dokumen gagal dibuka untuk dibaca."))?;
     let mut statement = db.prepare(&format!(
-        "SELECT id, source, root, rel_path, size, mtime, visibility FROM {INDEX_TABLE}
-         WHERE status != ? AND size >= 0 ORDER BY id"
+        "SELECT id, source, root, rel_path, size, mtime, visibility,
+                status != ? FROM {INDEX_TABLE} ORDER BY id"
     ))?;
     let mut rows = statement.query([ingest::status::PENDING])?;
     let data = cfg
@@ -251,30 +292,49 @@ fn targets(cfg: &Config) -> Result<Vec<Target>> {
         })
         .collect::<Result<HashMap<_, _>>>()?;
     let mut targets = Vec::new();
+    let mut skipped = Skipped::new();
     while let Some(row) = rows.next()? {
         let id: i64 = row.get(0)?;
         let source: String = row.get(1)?;
         let root: String = row.get(2)?;
         let relative: String = row.get(3)?;
-        let size = row.get(4)?;
+        let size: i64 = row.get(4)?;
         let mtime = row.get(5)?;
         let visibility: String = row.get(6)?;
+        let mut skip = |reason| *skipped.entry((reason, file_group(&relative))).or_default() += 1;
+        if !row.get::<_, bool>(7)? {
+            skip("belum_diingest");
+            continue;
+        }
+        if size < 0 {
+            skip("ingest_gagal_baca");
+            continue;
+        }
         let Some(folder) = roots
             .get(source.as_str())
             .filter(|folder| folder.to_string_lossy() == root)
         else {
+            skip("sumber_tidak_cocok");
             continue;
         };
         if serde_json::from_str::<Visibility>(&visibility).is_err() {
+            skip("akses_tidak_valid");
             continue;
         }
         let Some(path) = documents::resolve(folder, &relative) else {
+            skip("file_tidak_ditemukan");
             continue;
         };
-        if path.starts_with(&data) || !current(&path, size, mtime) {
+        if path.starts_with(&data) {
+            skip("di_folder_data");
+            continue;
+        }
+        if !current(&path, size, mtime) {
+            skip("berubah_sejak_ingest");
             continue;
         }
         let Some(kind) = Kind::for_path(&path).unwrap_or(Some(Kind::Unreadable)) else {
+            skip("jenis_tanpa_gambar");
             continue;
         };
         targets.push(Target {
@@ -286,7 +346,7 @@ fn targets(cfg: &Config) -> Result<Vec<Target>> {
             kind,
         });
     }
-    Ok(targets)
+    Ok((targets, skipped))
 }
 
 pub(crate) fn current(path: &Path, size: i64, mtime: i64) -> bool {
@@ -410,7 +470,14 @@ impl<E: FnMut(Vec<Prepared>) -> Result<Vec<Vec<f32>>> + Send> Work<E> {
     }
 }
 
-fn run(cfg: &Config, dll: &Path, gpu: bool, batch: usize, limit: Option<usize>) -> Result<()> {
+fn run(
+    cfg: &Config,
+    dll: &Path,
+    gpu: bool,
+    batch: usize,
+    limit: Option<usize>,
+    retry: bool,
+) -> Result<()> {
     let start = Instant::now();
     let model = cfg.gambar.as_ref().unwrap();
     let tokens = Tokens::load(&model.model)?;
@@ -438,6 +505,9 @@ fn run(cfg: &Config, dll: &Path, gpu: bool, batch: usize, limit: Option<usize>) 
         .collect();
     let mut store = Store::open(&path).map_err(|_| anyhow!("Simpanan gambar gagal dibuka."))?;
     store.reconcile(&stamps)?;
+    if retry {
+        println!("Gagal diulang file={}", store.retry_failed()?);
+    }
     let mut work = Work {
         store,
         capacity: batch,
@@ -507,10 +577,7 @@ fn run(cfg: &Config, dll: &Path, gpu: bool, batch: usize, limit: Option<usize>) 
             );
         }
     }
-    for (kind, count) in ["langsung", "docx", "pptx", "xlsx", "pdf"]
-        .into_iter()
-        .zip(counts)
-    {
+    for (kind, count) in GROUPS.into_iter().zip(counts) {
         println!(
             "Jenis {kind} diambil={} kecil={} duplikat={} gagal_decode={} pdf_dilewati={} pdf_gagal_baca={} pdf_ada_teks={} pdf_render={}",
             count.taken,
@@ -533,52 +600,4 @@ fn run(cfg: &Config, dll: &Path, gpu: bool, batch: usize, limit: Option<usize>) 
         start.elapsed().as_secs_f64()
     );
     Ok(())
-}
-
-// Langkah pencarian memakai jalur ini sebelum mengakses vektor atau rujukan.
-#[allow(dead_code)]
-pub(crate) async fn for_document(
-    cfg: &Config,
-    db: &Db,
-    index: &std::sync::Arc<DocIndex>,
-    user: &AuthUser,
-    id: i64,
-) -> Result<Vec<store::Entry>> {
-    let Some(model) = cfg.gambar.as_ref().filter(|_| index.table() == INDEX_TABLE) else {
-        return Ok(Vec::new());
-    };
-    let Some(document) = documents::rows(db, index.table(), vec![id])
-        .await?
-        .remove(&id)
-    else {
-        return Ok(Vec::new());
-    };
-    if document.visibility.is_none() || !document.allows_entry(user, &cfg.sources) {
-        return Ok(Vec::new());
-    }
-    let (index, user, sources, data, model) = (
-        index.clone(),
-        user.clone(),
-        cfg.sources.clone(),
-        cfg.data_dir.clone(),
-        model.clone(),
-    );
-    tokio::task::spawn_blocking(move || {
-        if live::original(&index, &user, &sources, &document)?.is_none() {
-            return Ok(Vec::new());
-        }
-        let stamp = stamp(
-            &document.root,
-            &document.rel_path,
-            document.size,
-            document.modified,
-        );
-        let tokens = Tokens::load(&model.model)?;
-        let path = store_path(&data, &model, tokens)?;
-        if !published(&path) {
-            return Ok(Vec::new());
-        }
-        store::document(&path, id, &stamp)
-    })
-    .await?
 }

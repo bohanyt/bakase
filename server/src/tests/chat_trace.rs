@@ -3,7 +3,7 @@ use axum::response::IntoResponse;
 use std::sync::Mutex;
 
 const ARGUMENTS: &str = r#"{ "query" : "torsi", "limit": 1 }"#;
-const EXCERPT: &str = "Torsi baut flange kelas 150 adalah 45 Nm untuk diameter M16.";
+const EXCERPT: &str = "Torsi baut engsel kelas 150 adalah 45 Nm untuk diameter M16.";
 
 #[tokio::test]
 async fn failed_round_keeps_partials_prompt_and_exact_model_input() {
@@ -179,14 +179,19 @@ impl Mock {
                 };
                 let gate = gate.clone();
                 async move {
-                    let stream = async_stream::stream! {
-                        if index == 1 && let Some(gate) = gate {
+                    use futures::StreamExt;
+                    let reply = futures::stream::once(async move {
+                        if index == 1
+                            && let Some(gate) = gate
+                        {
                             gate.notified().await;
                         }
-                        yield Ok::<_, Infallible>(output);
-                        if hold_last && index + 1 == count {
-                            std::future::pending::<()>().await;
-                        }
+                        Ok::<_, Infallible>(output)
+                    });
+                    let stream = if hold_last && index + 1 == count {
+                        reply.chain(futures::stream::pending()).left_stream()
+                    } else {
+                        reply.right_stream()
                     };
                     (
                         [(header::CONTENT_TYPE, "text/event-stream")],
@@ -460,9 +465,10 @@ async fn ordered_trace_preserves_dispatched_tool_results_and_cited_text_after_re
     writer.commit().unwrap();
     writer.wait_merging_threads().unwrap();
     index.reload().unwrap();
+    // Dokumennya masih boleh dibaca, hanya potongannya yang hilang dari index.
     assert_eq!(
         get_raw(&app, &chunk_route, &cookie).await.0,
-        StatusCode::NOT_FOUND
+        StatusCode::GONE
     );
     assert_eq!(trace(&state, &id).await.3["excerpts"][0], *excerpt);
 
@@ -631,6 +637,7 @@ async fn open_turn_after_archive(delete_account: bool) {
             StatusCode::UNAUTHORIZED
         );
         let store = files::FileStore::User {
+            access: None,
             db: state.db.clone(),
             dir: state.files_dir.clone(),
             user_id: owner,
@@ -1020,13 +1027,12 @@ async fn guest_request(app: &Router, path: &str, question: &str) -> String {
 }
 
 #[tokio::test]
-async fn guest_archive_requires_new_notice_and_keeps_failures_without_device_identifiers() {
+async fn guest_archive_keeps_answers_and_failures_without_device_identifiers() {
     let mut state = app_state();
     Arc::get_mut(&mut state).unwrap().guest.enabled = true;
     let _vision = Mock::start(
         &mut state,
         vec![
-            answer("Web lama.") + &completed(json!([])),
             answer("Jawaban baru.") + &completed(json!([])),
             answer("Potongan tamu."),
         ],
@@ -1034,11 +1040,6 @@ async fn guest_archive_requires_new_notice_and_keeps_failures_without_device_ide
     )
     .await;
     let app = router(state.clone());
-    assert!(
-        guest_request(&app, "/api/guest/chat", "Tanya lama.")
-            .await
-            .contains("event: done")
-    );
     assert!(
         guest_request(&app, "/api/guest/chat/archive-v1", "Tanya baru.")
             .await

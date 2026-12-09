@@ -244,6 +244,7 @@ impl Db {
         tx.execute_batch(crate::microsoft::SCHEMA)?;
         tx.execute_batch(crate::microsoft::ADDRESS_SCHEMA)?;
         tx.execute_batch(crate::turn_trace::SCHEMA)?;
+        crate::laporan::aplikasi::siapkan_db(&tx)?;
         let broken: i64 =
             tx.query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |r| {
                 r.get(0)
@@ -285,6 +286,17 @@ impl Db {
             ("doc_date_from", "TEXT"),
             ("date_version", "INTEGER NOT NULL DEFAULT 0"),
             ("date_indexed_at", "INTEGER"),
+            // Sidik isi file dan file asli untuk baris berstatus `salinan` (lihat
+            // `ingest::salinan`). Binary lama tidak membacanya.
+            // `sidik_indexed_at`: `indexed_at` baris saat sidik ditulis; sidik dari pembacaan
+            // sebelumnya (misalnya oleh binary lama) dihitung ulang.
+            ("sidik_isi", "TEXT"),
+            ("sidik_indexed_at", "INTEGER"),
+            ("salinan_dari", "INTEGER"),
+            // PDF formulir (lihat `ingest::templat`): sidik teks asli dan tandanya.
+            ("sidik_teks", "TEXT"),
+            ("sidik_teks_at", "INTEGER"),
+            ("templat", "INTEGER NOT NULL DEFAULT 0"),
         ] {
             let exists: i64 = tx.query_row(
                 &format!("SELECT COUNT(*) FROM pragma_table_info('{table}') WHERE name = ?1"),
@@ -298,6 +310,34 @@ impl Db {
             }
         }
         tx.execute_batch(crate::scan::SCHEMA)?;
+        for (table, column, kind) in [
+            ("sessions", "microsoft_tenant", "TEXT"),
+            ("sessions", "microsoft_oid", "TEXT"),
+            ("sessions", "microsoft_email", "TEXT"),
+            (
+                "sessions",
+                "microsoft_verified_emails",
+                "TEXT CHECK (json_type(microsoft_verified_emails) = 'array')",
+            ),
+            ("messages", "source_areas", "TEXT"),
+            ("messages", "provenance_version", "INTEGER"),
+            ("feedback", "source_areas", "TEXT"),
+            ("feedback", "provenance_version", "INTEGER"),
+            ("files", "source_areas", "TEXT"),
+            ("files", "provenance_version", "INTEGER"),
+            ("conversation_compactions", "source_areas", "TEXT"),
+            ("conversation_compactions", "provenance_version", "INTEGER"),
+        ] {
+            if !tx.query_row(
+                &format!(
+                    "SELECT EXISTS (SELECT 1 FROM pragma_table_info('{table}') WHERE name = ?1)"
+                ),
+                [column],
+                |r| r.get::<_, bool>(0),
+            )? {
+                tx.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {kind};"))?;
+            }
+        }
         // Jawaban yang berhenti sebelum selesai, dan kunci giliran supaya kiriman ulang tidak
         // dobel. Binary lama mengabaikan kedua kolom ini.
         for (column, declaration) in [
@@ -319,6 +359,9 @@ impl Db {
             "CREATE UNIQUE INDEX IF NOT EXISTS messages_turn_key ON messages(turn_key)
              WHERE turn_key IS NOT NULL;",
         )?;
+        // Kuota unggah dan File Saya mencari file per user, terbaru dulu. Hanya menambah index,
+        // jadi slot lama tetap bisa membuka database ini.
+        tx.execute_batch("CREATE INDEX IF NOT EXISTS files_user ON files(user_id, created_at);")?;
         tx.commit()?;
         conn.pragma_update(None, "foreign_keys", true)?;
         Ok(Self {
@@ -521,7 +564,7 @@ mod tests {
                 (1,'uji@example.test','Uji','','Review',0);
              INSERT INTO user_departments VALUES (1,'Operasional');
              INSERT INTO microsoft_identities VALUES ('t','o',1);
-             INSERT INTO sessions VALUES ('uji',1,0,100);
+             INSERT INTO sessions (token_hash,user_id,created_at,expires_at) VALUES ('uji',1,0,100);
              INSERT INTO usage_log (created_at,kind,user_id) VALUES (0,'chat',20);",
         )?;
         tx.commit()?;
@@ -674,7 +717,7 @@ mod tests {
         assert!(list(&old).contains(&(1, Some("Operasional".into()))));
 
         replace(&mut new, &["Operasional", "Review"]);
-        old.execute("INSERT INTO sessions VALUES ('uji', 1, 0, 100)", [])
+        old.execute("INSERT INTO sessions (token_hash,user_id,created_at,expires_at) VALUES ('uji', 1, 0, 100)", [])
             .unwrap();
         let session = || {
             use rusqlite::OptionalExtension;
@@ -751,6 +794,89 @@ mod tests {
         )
         .unwrap();
         conn
+    }
+
+    #[test]
+    fn provenance_marker_distinguishes_old_slot_writes_from_invalid_new_rows() {
+        use crate::acl::{Provenance, read_provenance};
+        let old = v3_database();
+        old.pragma_update(None, "foreign_keys", false).unwrap();
+        for sql in &MIGRATIONS[3..] {
+            old.execute_batch(sql).unwrap();
+        }
+        old.pragma_update(None, "user_version", MIGRATIONS.len() as i64)
+            .unwrap();
+        old.execute_batch(COMPACTIONS_SCHEMA).unwrap();
+        old.execute_batch(
+            "INSERT INTO files (id,user_id,conversation_id,name,kind,size,spec,created_at)
+             VALUES ('lama',1,'c1','uji.xlsx','xlsx',0,'{}',0);
+             INSERT INTO conversation_compactions (conversation_id,through_message_id,content)
+             VALUES ('c1',2,'ringkasan uji');",
+        )
+        .unwrap();
+        let db = Db::init(old).unwrap();
+        let c = db.conn.lock().unwrap();
+        let provenance = |table: &str| {
+            c.query_row(
+                &format!("SELECT source_areas, provenance_version FROM {table} LIMIT 1"),
+                [],
+                |row| read_provenance(row, 0),
+            )
+            .unwrap()
+        };
+        for table in ["messages", "feedback", "files", "conversation_compactions"] {
+            assert_eq!(provenance(table), Provenance::Legacy);
+        }
+        c.execute_batch(
+            "INSERT INTO files (id,user_id,conversation_id,name,kind,size,spec,created_at,source_areas)
+             VALUES ('baru',1,'c1','baru.xlsx','xlsx',0,'{}',0,NULL);",
+        ).unwrap();
+        let file = |id| {
+            c.query_row(
+                "SELECT source_areas, provenance_version FROM files WHERE id = ?1",
+                [id],
+                |r| read_provenance(r, 0),
+            )
+            .unwrap()
+        };
+        assert_eq!(file("baru"), Provenance::Legacy);
+        c.execute(
+            "UPDATE files SET provenance_version = 1 WHERE id = 'baru'",
+            [],
+        )
+        .unwrap();
+        assert_eq!(file("baru"), Provenance::Unknown);
+        c.execute(
+            "UPDATE files SET source_areas = 'rusak' WHERE id = 'baru'",
+            [],
+        )
+        .unwrap();
+        assert_eq!(file("baru"), Provenance::Unknown);
+        c.execute("UPDATE files SET source_areas = '[]' WHERE id = 'baru'", [])
+            .unwrap();
+        assert_eq!(file("baru"), Provenance::Known(Default::default()));
+        c.execute(
+            "UPDATE messages SET source_areas = '[]', sources = 'rusak', provenance_version = 1 WHERE id = 2",
+            [],
+        )
+        .unwrap();
+        let evidence = c
+            .query_row(
+                "SELECT sources,source_areas,provenance_version FROM messages WHERE id = 2",
+                [],
+                |r| Ok(crate::conversations::stored_evidence(r, 0, 1)?.1),
+            )
+            .unwrap();
+        assert_eq!(evidence, Provenance::Unknown);
+        let user = crate::acl::AuthUser {
+            id: 1,
+            email: String::new(),
+            name: String::new(),
+            departments: vec![],
+            role: crate::acl::Role::User,
+        };
+        assert!(file("lama").readable(&user, &[]));
+        assert!(!evidence.readable(&user, &[]));
     }
 
     #[test]

@@ -1,5 +1,6 @@
-# Salin ke config.toml lalu sesuaikan. API key jangan ditulis di sini:
-# isi lewat variabel lingkungan APP_AZURE_API_KEY.
+# Salin ke config.toml lalu sesuaikan. API key jangan ditulis di sini: simpan lewat
+# `rag-hub-server set-azure-key` (Windows Credential Manager). Env APP_AZURE_API_KEY, kalau
+# diisi, menimpa key yang tersimpan.
 
 bind = "127.0.0.1:8100"
 web_dir = "../web/dist"
@@ -15,15 +16,19 @@ context_tokens = 128000
 [auth]
 email_domain = "example.com"
 session_hours = 24
+# Sesi wajib masuk ulang setelah sekian hari sejak masuk, walaupun terus dipakai.
+session_max_days = 30
 # Aktifkan saat aplikasi diakses lewat HTTPS.
 secure_cookie = false
-# Pilihan departemen saat daftar dan saat admin menyetujui.
-departments = ["Umum", "Operasional", "Review"]
+# Pilihan departemen saat daftar dan saat admin menyetujui. Departemen IT membuka aplikasi
+# Laporan IT untuk user biasa (admin selalu bisa). Tambahkan "Counting app" untuk membuka
+# aplikasi Counting app per orang; departemen itu tidak membuka folder dokumen.
+departments = ["Umum", "Operasional", "Review", "IT"]
 # ID extension Edge Bakase yang boleh menampilkan Bakase di panel samping (32 huruf a-p,
 # lihat edge://extensions). Kosong: Bakase tidak bisa dipasang di iframe mana pun.
 # extension_ids = ["abcdefghijklmnopabcdefghijklmnop"]
 
-# Login Microsoft opsional. Aktifkan secure_cookie dan ikuti docs/deploy.md sebelum pilot.
+# Login Microsoft opsional. Aktifkan secure_cookie sebelum dipakai.
 # [auth.microsoft]
 # enabled = false
 # tenant_id = "00000000-0000-0000-0000-000000000000"
@@ -55,15 +60,34 @@ departments = ["Umum", "Operasional", "Review"]
 
 # Pencarian gabungan di chat. Aktif saat bagian ini diisi.
 # [makna]
-# model = 'D:\App\models\model-pilihan'
-# ort_dylib = 'D:\App\onnxruntime\onnxruntime.dll' # opsional, bawaan ORT_DYLIB_PATH
+# model = 'D:\App\data\models\granite-311m-r2'
+# ort_dylib = 'D:\App\ort\onnxruntime.dll' # opsional, bawaan ORT_DYLIB_PATH
 # threads = 2
 # gpu = false
 
+# GLPI untuk aplikasi Laporan IT. app_token juga bisa disimpan lewat set-glpi-app-token.
+# lewat_browser: server tidak bisa menjangkau GLPI, jadi panggilan
+# GLPI dijalankan browser user yang sedang membuka hub.
+# [glpi]
+# lewat_browser = true
+
+# Transkrip rekaman rapat di aplikasi Laporan IT. Tanpa bagian ini rekaman ditolak (transkrip
+# Teams .vtt tetap bisa). Jalur yang tidak diisi dicari di folder alat dengan susunan:
+#   ffmpeg\bin\ffmpeg.exe dan ffprobe.exe (build LGPL), whisper\Release\whisper-cli.exe,
+#   crispasr\crispasr-windows-x86_64-cuda126\crispasr.exe, model\ggml-large-v3-turbo.bin,
+#   model\qwen3-asr-1.7b-q8_0.gguf, model\ggml-silero-v5.1.2.bin
+# Mesin yang file-nya tidak ada dilewati; minimal satu harus ada.
+# [transkrip]
+# alat = 'D:\App\alat\transkrip'
+# gpu_qwen = 1      # kosong: GPU bawaan alat
+# gpu_whisper = 0
+# bahasa = "id"
+# thread = 6
+
 # Indeks gambar sumber diisi terpisah lewat embed-gambar setelah ingest teks.
 # [gambar]
-# model = 'D:\App\models\embeddinggemma-2\onnx'
-# ort_dylib = 'D:\App\gpu\bin\onnxruntime.dll' # opsional, bawaan ORT_DYLIB_PATH
+# model = 'D:\App\data\models\embeddinggemma-2'
+# ort_dylib = 'D:\App\ort\onnxruntime.dll' # opsional, bawaan ORT_DYLIB_PATH
 
 # Folder dokumen untuk pencarian. Setelah mengubah bagian ini, jalankan
 # `rag-hub-server ingest`. Semua file di satu folder memakai hak akses yang sama:
@@ -74,3 +98,9 @@ departments = ["Umum", "Operasional", "Review"]
 # name = "Review"
 # path = 'D:\Dokumen\Review'
 # visibility = { type = "departemen", departments = ["Review"] }
+
+# Akses Big Five berasal dari impor REPORTS_APP. Jangan tambahkan ke [auth].departments.
+# [[sources]]
+# name = "Big Five"
+# path = 'D:\Dokumen\Big Five'
+# visibility = { type = "departemen", departments = ["Big Five"] }

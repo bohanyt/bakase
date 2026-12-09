@@ -10,7 +10,7 @@ const PAGE_WIDTH = 720;
 
 type Pager = { page: number; total: number; move: (page: number) => void };
 
-function MediaViewer({ pager, waiting, note, onScroll, onFit, children }: {
+export function MediaViewer({ pager, waiting, note, onScroll, onFit, children }: {
   pager?: Pager;
   waiting: boolean;
   note?: ReactNode;

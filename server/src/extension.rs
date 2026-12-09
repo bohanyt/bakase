@@ -26,6 +26,14 @@ const FILES: &[(&str, &[u8])] = &[
         include_bytes!("../../extension/lib/snapshot.js"),
     ),
     (
+        "lib/waweb.js",
+        include_bytes!("../../extension/lib/waweb.js"),
+    ),
+    (
+        "lib/waweb-tangkap.js",
+        include_bytes!("../../extension/lib/waweb-tangkap.js"),
+    ),
+    (
         "icons/icon-16.png",
         include_bytes!("../../extension/icons/icon-16.png"),
     ),

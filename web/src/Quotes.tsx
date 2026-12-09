@@ -14,20 +14,47 @@ function regionOf(node: Node | null): HTMLElement | null {
   return el?.closest<HTMLElement>(REGION) ?? null;
 }
 
+/** Bingkai dokumen (Word/PowerPoint asli) yang sedang dipakai; teks yang diblok ada di dalamnya. */
+function activeFrame(): HTMLIFrameElement | null {
+  const el = document.activeElement;
+  return el instanceof HTMLIFrameElement && el.matches(REGION) ? el : null;
+}
+
 function readSelection() {
-  const sel = window.getSelection();
+  const frame = activeFrame();
+  const sel = frame ? (frame.contentWindow?.getSelection() ?? null) : window.getSelection();
   if (!sel || sel.isCollapsed || sel.rangeCount === 0) return null;
-  const region = regionOf(sel.anchorNode);
-  if (!region || region !== regionOf(sel.focusNode)) return null;
+  const region = frame ?? regionOf(sel.anchorNode);
+  if (!region || (!frame && region !== regionOf(sel.focusNode))) return null;
   const text = cleanQuoteText(sel.toString());
   if (!text) return null;
-  return { text, source: region.dataset.quoteSource || undefined, range: sel.getRangeAt(0) };
+  return { text, source: region.dataset.quoteSource || undefined, range: sel.getRangeAt(0), frame };
+}
+
+function clearSelection(frame: HTMLIFrameElement | null) {
+  frame?.contentWindow?.getSelection()?.removeAllRanges();
+  window.getSelection()?.removeAllRanges();
 }
 
 /** Di atas pilihan; di layar sentuh di bawahnya supaya tidak menutupi menu bawaan browser. */
-function place(range: Range): Spot | null {
-  const box = range.getBoundingClientRect();
+function place(range: Range, frame: HTMLIFrameElement | null): Spot | null {
+  const inner = range.getBoundingClientRect();
+  const offset = frame?.getBoundingClientRect();
+  let box = offset
+    ? { left: inner.left + offset.left, top: inner.top + offset.top, bottom: inner.bottom + offset.top, width: inner.width }
+    : { left: inner.left, top: inner.top, bottom: inner.bottom, width: inner.width };
   if (box.bottom < 0 || box.top > window.innerHeight) return null;
+  // Teks di bingkai hanya dihitung bagian yang terlihat di panel (bisa terpotong saat digulir
+  // atau diperbesar), supaya tombol tidak menutupi toolbar atau chat.
+  const clip = frame?.closest(".original-viewport")?.getBoundingClientRect();
+  if (clip) {
+    const left = Math.max(box.left, clip.left);
+    const right = Math.min(box.left + box.width, clip.right);
+    const top = Math.max(box.top, clip.top);
+    const bottom = Math.min(box.bottom, clip.bottom);
+    if (right < left || bottom < top) return null;
+    box = { left, top, bottom, width: right - left };
+  }
   const below = window.matchMedia("(pointer: coarse)").matches || box.top < 56;
   const x = Math.min(Math.max(box.left + box.width / 2, 60), window.innerWidth - 60);
   const y = below ? Math.min(box.bottom + 8, window.innerHeight - 48) : box.top - 8;
@@ -45,6 +72,7 @@ export function SelectionCite() {
   const [error, setError] = useState<string | null>(null);
   const buttonRef = useRef<HTMLButtonElement>(null);
   const rangeRef = useRef<Range | null>(null);
+  const frameRef = useRef<HTMLIFrameElement | null>(null);
   // Menekan tombol di layar sentuh bisa menghapus blok teks sebelum klik sampai.
   const holdRef = useRef(false);
 
@@ -58,20 +86,22 @@ export function SelectionCite() {
         if (!found) {
           if (holdRef.current || (buttonRef.current && document.activeElement === buttonRef.current)) return;
           rangeRef.current = null;
+          frameRef.current = null;
           setPicked(null);
           setError(null);
           return;
         }
         rangeRef.current = found.range;
+        frameRef.current = found.frame;
         setError(null);
-        setPicked({ text: found.text, source: found.source, spot: place(found.range) });
+        setPicked({ text: found.text, source: found.source, spot: place(found.range, found.frame) });
       });
     };
     const reposition = () => {
       const range = rangeRef.current;
       if (!range) return;
       cancelAnimationFrame(frame);
-      frame = requestAnimationFrame(() => setPicked((p) => p && { ...p, spot: place(range) }));
+      frame = requestAnimationFrame(() => setPicked((p) => p && { ...p, spot: place(range, frameRef.current) }));
     };
     const onPointerDown = (e: PointerEvent) => {
       holdRef.current = !!buttonRef.current?.contains(e.target as Node);
@@ -117,6 +147,7 @@ export function SelectionCite() {
   function close() {
     holdRef.current = false;
     rangeRef.current = null;
+    frameRef.current = null;
     setPicked(null);
     setError(null);
   }
@@ -129,7 +160,7 @@ export function SelectionCite() {
       setError(err);
       return;
     }
-    window.getSelection()?.removeAllRanges();
+    clearSelection(frameRef.current);
     close();
   }
 
@@ -152,7 +183,7 @@ export function SelectionCite() {
           onKeyDown={(e) => {
             if (e.key !== "Escape") return;
             e.preventDefault();
-            window.getSelection()?.removeAllRanges();
+            clearSelection(frameRef.current);
             close();
           }}
         >

@@ -75,14 +75,15 @@ pub async fn submit(
             // Jawaban asisten di percakapan milik user ini saja.
             let owned = tx
                 .query_row(
-                    "SELECT m.conversation_id FROM messages m
+                    "SELECT m.conversation_id, m.content, m.sources, m.source_areas, m.provenance_version
+                     FROM messages m
                      JOIN conversations c ON c.id = m.conversation_id
                      WHERE m.id = ?1 AND m.role = 'assistant' AND c.user_id = ?2",
                     params![message_id, user.id],
-                    |r| r.get::<_, String>(0),
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, crate::conversations::stored_evidence(r, 2, 3)?.1)),
                 )
                 .optional()?;
-            let Some(conversation_id) = owned else {
+            let Some((conversation_id, answer, areas)) = owned else {
                 return Ok(false);
             };
             let Some(rating) = rating else {
@@ -94,11 +95,6 @@ pub async fn submit(
                 return Ok(true);
             };
             let (question, answer) = if share {
-                let answer: String = tx.query_row(
-                    "SELECT content FROM messages WHERE id = ?1",
-                    params![message_id],
-                    |r| r.get(0),
-                )?;
                 // Pakai pertanyaan asal yang tercatat; pesan user sebelumnya hanya
                 // cadangan untuk jawaban lama yang belum punya `reply_to`.
                 let question: Option<String> = tx
@@ -125,15 +121,21 @@ pub async fn submit(
             } else {
                 (None, None)
             };
+            let areas = match areas {
+                crate::acl::Provenance::Legacy => "[]".into(),
+                crate::acl::Provenance::Known(areas) => serde_json::to_string(&areas)?,
+                crate::acl::Provenance::Unknown => "unknown".into(),
+            };
             tx.execute(
                 "INSERT INTO feedback
-                    (message_id, user_id, rating, reason, comment, shared_question, shared_answer, created_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)
+                    (message_id, user_id, rating, reason, comment, shared_question, shared_answer, created_at, source_areas, provenance_version)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, 1)
                  ON CONFLICT(message_id, user_id) DO UPDATE SET
                     rating = excluded.rating, reason = excluded.reason, comment = excluded.comment,
                     shared_question = excluded.shared_question, shared_answer = excluded.shared_answer,
-                    created_at = excluded.created_at",
-                params![message_id, user.id, rating, reason, comment, question, answer, now()],
+                    created_at = excluded.created_at, source_areas = excluded.source_areas,
+                    provenance_version = excluded.provenance_version",
+                params![message_id, user.id, rating, reason, comment, question, answer, now(), areas],
             )?;
             tx.commit()?;
             Ok(true)
@@ -177,6 +179,7 @@ pub async fn admin_list(
     State(state): State<Arc<AppState>>,
     AdminUser(admin): AdminUser,
 ) -> Result<Json<FeedbackList>, ApiError> {
+    let sources = state.sources.clone();
     let list = state
         .db
         .call(move |c| {
@@ -188,7 +191,8 @@ pub async fn admin_list(
             let mut stmt = c.prepare(
                 "SELECT f.id, f.rating, f.reason, f.comment, f.shared_question, f.shared_answer,
                         f.created_at, u.name, u.email, u.department, u.role,
-                        c.id, c.title, CASE WHEN c.id IS NOT NULL THEN f.message_id END, u.departments
+                        c.id, c.title, CASE WHEN c.id IS NOT NULL THEN f.message_id END, u.departments,
+                        f.source_areas, f.provenance_version
                  FROM feedback f
                  JOIN users_with_access u ON u.id = f.user_id
                  LEFT JOIN messages m ON m.id = f.message_id
@@ -198,20 +202,24 @@ pub async fn admin_list(
             )?;
             let items = stmt
                 .query_map([admin.id], |r| {
+                    let denied = !crate::acl::read_provenance(r, 15)?.readable(&admin, &sources);
+                    let redact = |value: Option<String>| value.map(|text| {
+                        if denied { crate::acl::ACCESS_REVOKED.into() } else { text }
+                    });
                     Ok(FeedbackRow {
                         id: r.get(0)?,
                         rating: r.get(1)?,
                         reason: r.get(2)?,
-                        comment: r.get(3)?,
-                        question: r.get(4)?,
-                        answer: r.get(5)?,
+                        comment: redact(r.get(3)?),
+                        question: redact(r.get(4)?),
+                        answer: redact(r.get(5)?),
                         created_at: r.get(6)?,
                         user_name: r.get(7)?,
                         user_email: r.get(8)?,
                         user_department: r.get(9)?,
                         user_role: r.get(10)?,
                         conversation_id: r.get(11)?,
-                        conversation_title: r.get(12)?,
+                        conversation_title: redact(r.get(12)?),
                         message_id: r.get(13)?,
                         user_departments: crate::access::from_row(r, 14)?,
                     })

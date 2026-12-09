@@ -20,10 +20,15 @@ try {
     Step 'cargo test' { cargo test -q }
 } finally { Pop-Location }
 
+# Salinan publik tidak membawa scripts/archive.
+$archiveTest = Join-Path $root 'scripts/archive/archive.test.cjs'
+if (Test-Path $archiveTest) { Step 'test skrip ARCHIVE' { node --test $archiveTest } }
+
 Push-Location (Join-Path $root 'web')
 try {
     if (-not (Test-Path 'node_modules')) { Step 'npm ci' { npm ci --silent } }
     Step 'lint frontend' { npm run lint --silent }
+    Step 'lint extension' { npm run lint:extension --silent }
     Step 'test frontend' { npm test --silent }
     Step 'build frontend' { npm run build --silent }
     Step 'build extension' { npm run build:extension --silent }

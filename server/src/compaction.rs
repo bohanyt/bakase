@@ -66,7 +66,9 @@ pub(crate) struct Summary {
     pub through_message_id: i64,
     pub content: String,
     #[serde(skip)]
-    references: References,
+    pub(crate) references: References,
+    #[serde(skip)]
+    pub(crate) provenance: crate::acl::Provenance,
 }
 
 impl Summary {
@@ -106,26 +108,28 @@ fn text_message(content: &str) -> ChatMessage {
 
 pub(crate) fn load(c: &Connection, id: &str) -> rusqlite::Result<Option<Summary>> {
     c.query_row(
-        "SELECT through_message_id, content, references_json
+        "SELECT through_message_id, content, references_json, source_areas, provenance_version
          FROM conversation_compactions WHERE conversation_id = ?1",
         [id],
         |r| {
-            let references: String = r.get(2)?;
-            let references = serde_json::from_str(&references).map_err(|e| {
-                rusqlite::Error::FromSqlConversionFailure(
-                    2,
-                    rusqlite::types::Type::Text,
-                    Box::new(e),
-                )
-            })?;
-            Ok(Summary {
+            let Some(references) = r
+                .get_ref(2)?
+                .as_str()
+                .ok()
+                .and_then(|json| serde_json::from_str(json).ok())
+            else {
+                return Ok(None);
+            };
+            Ok(Some(Summary {
                 through_message_id: r.get(0)?,
                 content: r.get(1)?,
                 references,
-            })
+                provenance: crate::acl::read_provenance(r, 3)?,
+            }))
         },
     )
     .optional()
+    .map(Option::flatten)
 }
 
 async fn save(
@@ -137,6 +141,10 @@ async fn save(
 ) -> anyhow::Result<bool> {
     let id = id.to_owned();
     let references = serde_json::to_string(&summary.references)?;
+    let crate::acl::Provenance::Known(areas) = &summary.provenance else {
+        anyhow::bail!("Area sumber ringkasan belum diketahui");
+    };
+    let areas = serde_json::to_string(areas)?;
     let summary = summary.clone();
     state
         .db
@@ -146,13 +154,14 @@ async fn save(
             }
             let tx = c.transaction()?;
             let changed = tx.execute(
-            "INSERT INTO conversation_compactions (conversation_id, through_message_id, content, references_json)
-             SELECT id, ?1, ?2, ?3 FROM conversations WHERE id = ?4 AND user_id = ?5
+            "INSERT INTO conversation_compactions (conversation_id, through_message_id, content, references_json, source_areas, provenance_version)
+             SELECT id, ?1, ?2, ?3, ?6, 1 FROM conversations WHERE id = ?4 AND user_id = ?5
              ON CONFLICT(conversation_id) DO UPDATE SET
                  through_message_id = excluded.through_message_id,
-                 content = excluded.content, references_json = excluded.references_json
+                 content = excluded.content, references_json = excluded.references_json,
+                 source_areas = excluded.source_areas, provenance_version = excluded.provenance_version
              WHERE excluded.through_message_id > conversation_compactions.through_message_id",
-            params![summary.through_message_id, summary.content, references, id, user_id],
+            params![summary.through_message_id, summary.content, references, id, user_id, areas],
         )?;
             if changed == 0 || Instant::now() >= deadline {
                 return Ok(false);
@@ -290,10 +299,9 @@ struct Checkpoint<'a> {
 }
 
 impl Checkpoint<'_> {
-    async fn recheck(&mut self, state: &AppState, user_id: i64) -> anyhow::Result<()> {
+    async fn recheck(&mut self, state: &AppState, turn: &Turn) -> anyhow::Result<()> {
         if let Some(summary) = &self.summary
-            && !conversations::can_reuse_summary(state, user_id, &summary.references.documents)
-                .await?
+            && !conversations::can_reuse_summary(state, turn, summary).await?
         {
             self.summary = None;
         }
@@ -320,7 +328,7 @@ async fn compact_locked(
     if let Some(summary) = stored.filter(|s| {
         s.through_message_id < turn.question_id && s.readable_before(turn.first_revoked)
     }) {
-        if conversations::can_reuse_summary(state, user_id, &summary.references.documents)
+        if conversations::can_reuse_summary(state, turn, &summary)
             .await
             .map_err(|_| anyhow::anyhow!("akses ringkasan gagal diperiksa"))?
         {
@@ -333,13 +341,13 @@ async fn compact_locked(
             checkpoint.summary = None;
         } else {
             checkpoint
-                .recheck(state, user_id)
+                .recheck(state, turn)
                 .await
                 .map_err(|_| anyhow::anyhow!("akses ringkasan gagal diperiksa"))?;
         }
     } else if stored_boundary.is_some() {
         checkpoint
-            .recheck(state, user_id)
+            .recheck(state, turn)
             .await
             .map_err(|_| anyhow::anyhow!("akses ringkasan gagal diperiksa"))?;
     } else {
@@ -383,19 +391,22 @@ async fn compact_locked(
         }
         let references = conversations::summary_references(
             state,
-            user_id,
-            turn.id.clone(),
+            turn,
             (
                 previous.map_or(0, |s| s.through_message_id),
                 through_message_id,
             ),
             previous.map(|s| s.references.clone()).unwrap_or_default(),
+            previous
+                .and_then(|s| s.provenance.areas())
+                .cloned()
+                .unwrap_or_default(),
         )
         .await
         .map_err(|_| anyhow::anyhow!("rujukan ringkasan gagal dibaca"))?;
-        let Some(references) = references else {
+        let Some((references, areas)) = references else {
             checkpoint
-                .recheck(state, user_id)
+                .recheck(state, turn)
                 .await
                 .map_err(|_| anyhow::anyhow!("akses ringkasan gagal diperiksa"))?;
             break;
@@ -420,17 +431,18 @@ async fn compact_locked(
             through_message_id,
             content,
             references,
+            provenance: crate::acl::Provenance::Known(areas),
         };
         anyhow::ensure!(
             weight(&updated.message()) + weight(&turn.history[turn.history.len() - 1]) <= threshold,
             "ringkasan dan pesan terakhir melebihi anggaran konteks"
         );
-        if !conversations::can_reuse_summary(state, user_id, &updated.references.documents)
+        if !conversations::can_reuse_summary(state, turn, &updated)
             .await
             .map_err(|_| anyhow::anyhow!("akses ringkasan gagal diperiksa"))?
         {
             checkpoint
-                .recheck(state, user_id)
+                .recheck(state, turn)
                 .await
                 .map_err(|_| anyhow::anyhow!("akses ringkasan gagal diperiksa"))?;
             break;

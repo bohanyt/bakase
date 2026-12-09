@@ -8,6 +8,25 @@ export function sourcePreviewPage(stored: number | null, indexed?: number | null
   return indexed ?? stored;
 }
 
+/** Kode server untuk potongan yang sudah berganti padahal dokumennya masih boleh dibaca. */
+export const CHUNK_GONE = 410;
+
+/** Catatan di atas PDF asli saat potongan yang dikutip gagal dimuat. Potongan yang sudah
+ * berganti berarti halaman yang tampil berasal dari file terbaru, jadi tidak boleh terbaca
+ * sebagai bukti jawaban lama. Galat tanpa kode (jaringan) diberi pesan sendiri. */
+export function pdfCitationNote(status: number | null, message: string): string {
+  if (status === CHUNK_GONE) {
+    return "Potongan yang dikutip sudah tidak ada; dokumennya mungkin sudah diperbarui. Halaman di bawah berasal dari file terbaru dan bisa berbeda dari bukti jawaban ini.";
+  }
+  return status === null ? "Potongan yang dikutip belum bisa dimuat. Periksa koneksi, lalu coba lagi." : message;
+}
+
+/** PDF asli hanya ditampilkan di bawah galat potongan kalau dokumennya masih bisa dibuka:
+ * 404 berarti dokumennya tidak ada atau tidak boleh dibaca, jadi cukup pesan server. */
+export function showPdfAfterChunkError(status: number | null): boolean {
+  return status !== 404;
+}
+
 /** Judul tingkat dua dari pembaca spreadsheet berawalan nama sheet, lalu label tabel. */
 export function sourcePreviewText(text: string, kind: string, status: string, sheetCount?: number) {
   if (status !== "ok" || (sheetCount ?? 1) > 1 || !["xls", "xlsx", "xlsm", "ods"].includes(kind)) return text;
@@ -39,6 +58,8 @@ export type DocumentItem = {
   chunks: number;
   /** File asli bisa diunduh. */
   available: boolean;
+  /** Status `salinan`: judul file yang isinya sama dan ikut dicari. */
+  copy_of?: string | null;
 };
 
 export type DocumentList = {
@@ -88,6 +109,8 @@ export function statusNote(status: string): string {
       return "File ini terlalu besar untuk dibaca (lebih dari 150 MB).";
     case "kosong":
       return "File ini tidak berisi teks yang bisa dibaca.";
+    case "salinan":
+      return "Isinya sama persis dengan file lain di sumber ini. Bakase mencari isinya dari file itu, jadi isinya tidak muncul dua kali.";
     default:
       return "Teks file ini belum tersedia.";
   }

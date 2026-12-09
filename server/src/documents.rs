@@ -20,7 +20,7 @@ use axum::{
     http::{HeaderValue, Method, StatusCode, header},
     response::{IntoResponse, Response},
 };
-use rusqlite::{OptionalExtension, params_from_iter};
+use rusqlite::params_from_iter;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -425,6 +425,8 @@ pub struct ListedDocument {
     pub chunks: i64,
     /// File asli bisa diunduh. `chunks` hanya menghitung isi.
     pub available: bool,
+    /// Untuk status `salinan`: judul file yang isinya sama dan ikut dicari.
+    pub copy_of: Option<String>,
 }
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Deserialize)]
@@ -474,13 +476,17 @@ pub(crate) fn display_title(original: &str) -> String {
     let Some((hash, name)) = original.split_once('_') else {
         return original.to_owned();
     };
-    if hash.len() < 8
+    let name = if let Some((_, _, name)) = crate::ingest::archive_revisioned_name(original) {
+        name
+    } else if hash.len() < 8
         || !hash.bytes().all(|b| b.is_ascii_hexdigit())
         || !hash.bytes().any(|b| b.is_ascii_digit())
         || !hash.bytes().any(|b| b.is_ascii_alphabetic())
     {
         return original.to_owned();
-    }
+    } else {
+        name
+    };
 
     let name = TECHNICAL_SUFFIXES
         .iter()
@@ -709,9 +715,17 @@ fn list_in(
     };
     params.push(Sql::Integer(limit as i64));
     params.push(Sql::Integer(offset as i64));
+    let copy_of = if table == crate::search::INDEX_TABLE {
+        format!(
+            // Binary lama bisa membaca ulang baris salinan tanpa mengosongkan `salinan_dari`.
+            "(SELECT document_display_title(asli.title) FROM {table} AS asli WHERE asli.id = {table}.salinan_dari AND {table}.status = 'salinan')"
+        )
+    } else {
+        "NULL".to_owned()
+    };
     let mut stmt = c.prepare(&format!(
         "SELECT id, source, rel_path, title, kind, status, mtime, size, pages, chunks, version,
-                document_display_title(title) AS display_title, {doc_date}, {}
+                document_display_title(title) AS display_title, {doc_date}, {}, {copy_of}
          FROM {table} WHERE {matching} ORDER BY {order} LIMIT ? OFFSET ?",
         v4_column(table, "doc_date_from")
     ))?;
@@ -733,6 +747,7 @@ fn list_in(
             size: r.get(7)?,
             pages: r.get(8)?,
             chunks: r.get(9)?,
+            copy_of: r.get(14)?,
         })
     })?;
     for row in rows {
@@ -872,10 +887,12 @@ pub async fn chunk(
         return Err(not_found());
     }
     let (id, who) = (chunk_id.clone(), user.clone());
-    // Dokumennya boleh dibaca, jadi pesan ini tidak membocorkan apa pun. Biasanya
-    // potongannya hilang karena dokumen sudah diperbarui sejak dikutip.
+    // Dokumennya boleh dibaca, jadi pesan dan kode 410 ini tidak membocorkan apa pun. Biasanya
+    // potongannya hilang karena dokumen sudah diperbarui sejak dikutip. Kode 410 membedakannya
+    // dari 404 (dokumen tidak ada atau tidak boleh dibaca) untuk panel sitasi.
     let changed = || {
-        ApiError::not_found(
+        ApiError::new(
+            StatusCode::GONE,
             "Potongan ini sudah tidak ada; dokumennya mungkin sudah diperbarui. Unduh dokumen asli untuk melihat isi terbaru.",
         )
     };
@@ -1077,6 +1094,41 @@ pub async fn download(
     Ok(response)
 }
 
+/// `GET /api/documents/{id}/sheet`: pratinjau per sheet untuk dokumen sumber Excel, dengan
+/// aturan akses yang sama seperti `download` dan bentuk jawaban yang sama dengan
+/// `/api/files/{id}/sheet`.
+pub async fn sheet(
+    State(state): State<Arc<AppState>>,
+    user: AuthUser,
+    Path(id): Path<i64>,
+    axum::extract::Query(query): axum::extract::Query<crate::files::SheetQuery>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let Some(index) = state.docs.clone() else {
+        return Err(unavailable());
+    };
+    let (document, path) = original(&state.db, &index, &user, &state.sources, id).await?;
+    let name = path
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| document.title.clone());
+    crate::files::sheet_preview(document.kind, name, query.name, async move {
+        // Pesan pembaca snapshot ditulis untuk hitung_xlsx; pratinjau memakai pesannya sendiri.
+        // File yang sedang dibuka di Excel juga ditolak di sini (mode berbagi ketat), lalu
+        // pratinjau menampilkan teks hasil baca sebagai gantinya.
+        tokio::task::spawn_blocking(move || read_excel_snapshot(&path))
+            .await
+            .map_err(|_| crate::files::NOT_READABLE.to_owned())?
+            .map_err(|message| {
+                if message == NOT_FOUND {
+                    crate::files::NOT_READABLE.to_owned()
+                } else {
+                    PREVIEW_UNREADABLE.to_owned()
+                }
+            })
+    })
+    .await
+}
+
 async fn original(
     db: &Db,
     index: &Arc<DocIndex>,
@@ -1106,6 +1158,9 @@ async fn original(
     .map_err(|e| ApiError::from(anyhow::Error::from(e)))?
 }
 
+/// Pesan pratinjau per sheet saat snapshot file Excel sumber tidak bisa diambil.
+const PREVIEW_UNREADABLE: &str = "File Excel ini belum bisa dibuka per sheet (sedang dipakai, berubah, atau lebih dari 64 MiB). Unduh file aslinya.";
+
 pub(crate) fn is_excel(kind: &str) -> bool {
     matches!(kind, "xlsx" | "xlsm" | "xls")
 }
@@ -1117,21 +1172,9 @@ pub(crate) async fn excel_snapshot(
     sources: &Arc<Vec<SourceConfig>>,
     id: i64,
 ) -> Result<(DocumentRow, Vec<u8>), String> {
-    let mut user = user.clone();
-    if user.id != 0 {
-        // ID 0 hanya dipakai oleh perintah CLI `tanya`.
-        let user_id = user.id;
-        let (departments, role) = db.call(move |c| {
-            Ok(c.query_row(
-                "SELECT departments, role FROM users_with_access WHERE id = ? AND status = 'active'",
-                [user_id],
-                |r| Ok((crate::access::from_row(r, 0)?, r.get::<_, String>(1)?)),
-            ).optional()?)
-        }).await.ok().flatten().ok_or(NOT_FOUND)?;
-        user.departments = departments;
-        user.role = crate::acl::Role::parse(&role).ok_or(NOT_FOUND)?;
-    }
-    let (document, path) = original(db, index, &user, sources, id)
+    // Pemanggil sudah mencocokkan `user` dengan sesi tepat sebelum ini (`DocAccess::recheck`).
+    // Akses Big Five hanya ada di sesi, jadi jangan dibaca ulang dari tabel user.
+    let (document, path) = original(db, index, user, sources, id)
         .await
         .map_err(|_| NOT_FOUND)?;
     if !is_excel(&document.kind) {

@@ -1,7 +1,7 @@
 import { useEffect, useRef, useState, type FormEvent, type KeyboardEvent } from "react";
 import { ArrowUpIcon, SignInIcon } from "@phosphor-icons/react";
-import { Streamdown } from "streamdown";
-import { ERROR_MODE, realStatus } from "./api";
+import { Streamdown, type ControlsConfig } from "streamdown";
+import { ERROR_MODE, errorMessage, readSse, realStatus } from "./api";
 import { BlockedImage } from "./BlockedImage";
 import { Mascot } from "./Mascot";
 import { saveFollowUp } from "./guestFollowUp";
@@ -11,6 +11,7 @@ const EXAMPLES = ["Apa isi ringkasan rapat yang baik?", "Cara membuat tabel angg
 
 type Phase = "ask" | "answering" | "done";
 const ANSWER_COMPONENTS = { img: BlockedImage };
+const ANSWER_CONTROLS: ControlsConfig = { table: { copy: true, download: false, fullscreen: false }, code: { copy: true, download: false }, mermaid: false };
 
 /** Satu pertanyaan tanpa login. Lanjutannya disimpan dan dipakai setelah masuk. */
 export function GuestAsk({ onWantLogin }: { onWantLogin: () => void }) {
@@ -42,41 +43,14 @@ export function GuestAsk({ onWantLogin }: { onWantLogin: () => void }) {
         signal: controller.signal,
       });
       const status = realStatus(res.status, res.headers.get("X-app-Status"));
-      if (status < 200 || status >= 300 || !res.body) {
-        let message = `Server menjawab ${status}.`;
-        try {
-          const data = await res.json();
-          if (typeof data?.message === "string") message = data.message;
-        } catch {
-          /* jawaban bukan JSON */
-        }
-        throw new Error(message);
-      }
-      const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
-      let buffer = "";
+      if (status < 200 || status >= 300 || !res.body) throw new Error(await errorMessage(res));
       let finished = false;
-      while (true) {
-        const { value, done } = await reader.read();
-        if (done) break;
-        buffer += value;
-        let sep: number;
-        while ((sep = buffer.indexOf("\n\n")) !== -1) {
-          const raw = buffer.slice(0, sep);
-          buffer = buffer.slice(sep + 2);
-          let event = "message";
-          let data = "";
-          for (const line of raw.split("\n")) {
-            if (line.startsWith("event:")) event = line.slice(6).trim();
-            else if (line.startsWith("data:")) data += line.slice(5).trim();
-          }
-          if (!data) continue;
-          const payload = JSON.parse(data);
-          if (event === "delta") setAnswer((a) => a + payload.text);
-          else if (event === "error") {
-            setError(payload.message);
-            finished = true;
-          } else if (event === "done") finished = true;
-        }
+      for await (const { event, data: payload } of readSse(res.body)) {
+        if (event === "delta") setAnswer((a) => a + payload.text);
+        else if (event === "error") {
+          setError(payload.message);
+          finished = true;
+        } else if (event === "done") finished = true;
       }
       if (!finished) setError("Jawaban terputus sebelum selesai. Masuk untuk bertanya lagi.");
     } catch (err) {
@@ -156,7 +130,7 @@ export function GuestAsk({ onWantLogin }: { onWantLogin: () => void }) {
             {answer ? (
               <Streamdown
                 components={ANSWER_COMPONENTS}
-                controls={{ table: { copy: true, download: false, fullscreen: false }, code: { copy: true, download: false }, mermaid: false }}
+                controls={ANSWER_CONTROLS}
               >
                 {answer}
               </Streamdown>

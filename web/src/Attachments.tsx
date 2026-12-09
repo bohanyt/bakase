@@ -1,7 +1,7 @@
 import { WarningCircleIcon, XIcon } from "@phosphor-icons/react";
 import { useCallback, useContext, useEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
-import { isImageKind } from "./attachment";
+import { isImageKind, uploadText } from "./attachment";
 import type { AttachmentDraft, Draft } from "./attachmentDraft";
 import { FileIcon } from "./FileIcon";
 import { formatSize, kindLabel, type FileRef } from "./messages";
@@ -69,7 +69,8 @@ export function AttachmentChips({ draft, onDone }: { draft: AttachmentDraft; onD
         <ul className="attachments" aria-label="Lampiran untuk pesan ini">
           {draft.items.map((d) => {
             const image = !!d.url;
-            const state = d.status === "uploading" ? `mengunggah ${Math.round(d.progress * 100)}%` : d.status === "error" ? "gagal" : "siap";
+            const uploading = d.status === "uploading" ? uploadText(d.progress, formatSize(d.file.size)) : null;
+            const state = uploading ?? (d.status === "error" ? "gagal" : "siap");
             return (
               <li key={d.key} className={`attachment${image ? " image" : ""}${d.status === "error" ? " failed" : ""}`}>
                 <button
@@ -94,7 +95,7 @@ export function AttachmentChips({ draft, onDone }: { draft: AttachmentDraft; onD
                       <span className="attachment-meta">
                         <span className="attachment-name">{d.name}</span>
                         <span className="attachment-size">
-                          {d.status === "error" ? "Gagal diunggah" : `${kindLabel(d.kind)} · ${formatSize(d.file.size)}`}
+                          {d.status === "error" ? "Gagal diunggah" : (uploading ?? `${kindLabel(d.kind)} · ${formatSize(d.file.size)}`)}
                         </span>
                       </span>
                     </>

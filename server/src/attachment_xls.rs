@@ -346,6 +346,10 @@ pub(crate) fn prepare_source(bytes: Vec<u8>) -> Option<Vec<u8>> {
     }
 }
 
+pub(crate) fn prepare_uploaded_values(bytes: &[u8]) -> Result<Cow<'_, [u8]>, String> {
+    prepare(Cow::Borrowed(bytes), Scope::Attachment).map(|(prepared, _)| prepared)
+}
+
 fn chart_free(workbook: &[u8]) -> Result<bool, String> {
     let is_chart = |kind, data: &[u8]| -> Result<bool, String> {
         Ok(kind == FILEPASS || (BOF.contains(&kind) && u16_at(data, 2)? == 0x0020))

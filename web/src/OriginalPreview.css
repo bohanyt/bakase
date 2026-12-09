@@ -121,3 +121,21 @@
 @media (prefers-reduced-motion: reduce) {
   .original-stack > * { transition: none; }
 }
+
+/* Word dan PowerPoint asli. Tinggi bingkai mengikuti isinya; yang menggulir adalah panel. */
+.office-frame {
+  display: block;
+  width: 100%;
+  border: 0;
+  background: transparent;
+  color-scheme: light;
+}
+
+.office-viewer {
+  display: flex;
+  flex-direction: column;
+  flex: 1;
+  min-height: 0;
+}
+
+.office-viewer[hidden] { display: none; }

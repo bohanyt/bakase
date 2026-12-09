@@ -43,6 +43,24 @@ pub(crate) fn init(tx: &Transaction<'_>) -> rusqlite::Result<()> {
     if !initialized(tx)? {
         tx.execute_batch(SCHEMA)?;
     }
+    tx.execute_batch(
+        "CREATE TABLE IF NOT EXISTS big_five_grants (email TEXT PRIMARY KEY COLLATE NOCASE);
+         CREATE TABLE IF NOT EXISTS big_five_grant_owners (
+            email TEXT PRIMARY KEY COLLATE NOCASE,
+            archive_user_ids TEXT NOT NULL
+         );
+         CREATE TABLE IF NOT EXISTS imported_access_scoped (
+            email TEXT PRIMARY KEY COLLATE NOCASE
+                       REFERENCES imported_access(email) ON DELETE CASCADE
+         );",
+    )?;
+    if !tx.query_row(
+        "SELECT EXISTS (SELECT 1 FROM pragma_table_info('imported_access_scoped') WHERE name = 'scope')",
+        [],
+        |row| row.get::<_, bool>(0),
+    )? {
+        tx.execute_batch("ALTER TABLE imported_access_scoped ADD COLUMN scope TEXT;")?;
+    }
     Ok(())
 }
 

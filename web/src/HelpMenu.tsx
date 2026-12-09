@@ -1,8 +1,51 @@
-import { QuestionIcon, SidebarSimpleIcon, XIcon } from "@phosphor-icons/react";
+import { PuzzlePieceIcon, QuestionIcon, SidebarSimpleIcon, WhatsappLogoIcon, XIcon } from "@phosphor-icons/react";
 import { useEffect, useRef, useState, type ReactNode } from "react";
+import { nextRoll, ROLL_ROUNDS, rollDelay, START } from "./helpRoll";
 import { currentBrowser, type Browser } from "./installBrowser";
 import { SupportLink } from "./SupportLink";
 import "./HelpMenu.css";
+
+const REDUCED_MOTION = "(prefers-reduced-motion: reduce)";
+
+/** Ikon tombol Bantuan: isi menunya (WhatsApp IT dan pasang extension) bergulir ke samping tiap
+ * 2 detik selama 3 putaran, lalu berganti ke tanda tanya dan diam 1 menit. Saat diarahkan kursor
+ * selalu tanda tanya. Diam di tanda tanya kalau sistem meminta animasi dikurangi atau isinya hanya
+ * satu. */
+function HelpGlyph({ whatsapp, canInstall }: { whatsapp: boolean; canInstall: boolean }) {
+  const icons = [
+    whatsapp && <WhatsappLogoIcon key="wa" size={21} />,
+    canInstall && <PuzzlePieceIcon key="ext" size={21} />,
+  ].filter((icon) => icon !== false);
+  const [reduced, setReduced] = useState(() => globalThis.matchMedia?.(REDUCED_MOTION).matches ?? false);
+  // Pengaturan "kurangi animasi" yang diubah saat Bakase terbuka langsung diikuti.
+  useEffect(() => {
+    const query = globalThis.matchMedia?.(REDUCED_MOTION);
+    if (!query) return;
+    const update = () => setReduced(query.matches);
+    query.addEventListener("change", update);
+    return () => query.removeEventListener("change", update);
+  }, []);
+  const rolling = icons.length > 1 && !reduced;
+  const [roll, setRoll] = useState(START);
+  useEffect(() => {
+    if (!rolling) return;
+    const timer = setTimeout(() => setRoll((current) => nextRoll(current, icons.length)), rollDelay(roll));
+    return () => clearTimeout(timer);
+  }, [roll, rolling, icons.length]);
+  if (!rolling) return <QuestionIcon size={21} />;
+  // Ikon berulang per putaran, plus ikon pertama di ujung supaya akhir putaran sama dengan awalnya.
+  const strip = Array.from({ length: ROLL_ROUNDS }, () => icons).flat().concat(icons[0]);
+  return (
+    <span className={`help-glyph${roll.resting ? " resting" : ""}`} aria-hidden="true">
+      <span className="help-roll">
+        <span className="help-strip" style={{ transform: `translateX(${-roll.index * 21}px)` }}>
+          {strip.map((icon, i) => <span key={i}>{icon}</span>)}
+        </span>
+      </span>
+      <QuestionIcon className="help-q" size={21} />
+    </span>
+  );
+}
 
 export function HelpMenu({ whatsapp, canInstall, onInstall }: {
   whatsapp?: string | null;
@@ -15,7 +58,7 @@ export function HelpMenu({ whatsapp, canInstall, onInstall }: {
   return (
     <>
       <button ref={trigger} type="button" className="icon-btn help-trigger" aria-label="Bantuan" popoverTarget="help-menu">
-        <QuestionIcon size={21} />
+        <HelpGlyph whatsapp={!!whatsapp} canInstall={canInstall} />
       </button>
       <div
         ref={menu}

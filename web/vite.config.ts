@@ -1,3 +1,4 @@
+/// <reference types="vitest/config" />
 import { readdirSync, readFileSync } from "node:fs";
 import { createRequire } from "node:module";
 import { dirname, join } from "node:path";
@@ -46,4 +47,6 @@ export default defineConfig({
       "/api": { target: "http://127.0.0.1:8100", changeOrigin: false },
     },
   },
+  // File *.test.ts dijalankan node --test; vitest hanya untuk test komponen (*.test.tsx).
+  test: { include: ["src/**/*.test.tsx"] },
 });

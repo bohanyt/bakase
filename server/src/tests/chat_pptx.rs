@@ -108,6 +108,7 @@ async fn pptx_tool_persists_file_with_owner_only_read_preview_and_download() {
 
     let reader = |user_id, conversation_id| agent::ToolContext {
         files: files::FileStore::User {
+            access: None,
             db: state.db.clone(),
             dir: state.files_dir.clone(),
             user_id,

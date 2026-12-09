@@ -27,18 +27,18 @@ use sha2::{Digest, Sha256};
 use std::{
     collections::HashMap,
     sync::{Arc, Mutex, OnceLock},
-    time::Duration,
+    time::{Duration, Instant},
 };
 use tokio::sync::Semaphore;
 
 pub const SESSION_COOKIE: &str = "app_session";
 /// ID user yang sedang tampil di tab pengirim.
-const TAB_USER_HEADER: &str = "x-app-user";
+pub(crate) const TAB_USER_HEADER: &str = "x-app-user";
 const MIN_PASSWORD: usize = 10;
 const MAX_PASSWORD: usize = 200;
 const MAX_FAILURES: u32 = 5;
 const LOCK_SECS: i64 = 15 * 60;
-/// Email yang dicatat pembatas sekaligus.
+/// Email, atau perangkat, yang dicatat tiap pembatas sekaligus.
 const MAX_TRACKED: usize = 10_000;
 /// Batas alamat email di RFC 5321.
 const MAX_EMAIL: usize = 254;
@@ -47,6 +47,9 @@ const ARGON_PARALLEL: usize = if cfg!(test) { 64 } else { 4 };
 const ARGON_WAIT: Duration = Duration::from_secs(5);
 
 static ARGON_SLOTS: Semaphore = Semaphore::const_new(ARGON_PARALLEL);
+
+/// Pendaftaran yang menunggu persetujuan admin paling banyak sekian.
+pub(crate) const MAX_PENDING: i64 = 200;
 
 // ---------- password ----------
 
@@ -158,7 +161,7 @@ pub(crate) fn session_cookie(token: String, state: &AppState) -> Cookie<'static>
         .http_only(true)
         .same_site(SameSite::Lax)
         .secure(state.auth.secure_cookie)
-        .max_age(time_duration(state.auth.session_hours * 3600))
+        .max_age(time_duration(state.auth.session_ttl()))
         .build()
 }
 
@@ -176,7 +179,7 @@ pub(crate) async fn create_session(
 ) -> Result<Option<String>, ApiError> {
     let token = new_token();
     let hash = token_hash(&token);
-    let ttl = state.auth.session_hours * 3600;
+    let ttl = state.auth.session_ttl();
     let admins_only = state.auth.microsoft_full();
     let created = state
         .db
@@ -211,45 +214,88 @@ pub(crate) fn insert_session(
     Ok(n == 1)
 }
 
+const BIG_FIVE_SESSION: &str = "EXISTS (
+    SELECT 1 FROM microsoft_identities i
+    JOIN microsoft_primary_emails p ON p.user_id = i.user_id
+    JOIN big_five_grants g ON g.email = p.email
+    WHERE i.user_id = u.id AND i.tenant_id = s.microsoft_tenant AND i.object_id = s.microsoft_oid
+      AND p.email = s.microsoft_email
+      AND s.microsoft_verified_emails IS NOT NULL
+      AND NOT EXISTS (
+          SELECT 1 FROM imported_access_bans b WHERE b.email IN (p.email, u.email)
+          UNION ALL
+          SELECT 1 FROM json_each(s.microsoft_verified_emails) e
+          JOIN imported_access_bans b ON b.email = e.value
+          UNION ALL
+          SELECT 1 FROM microsoft_addresses a JOIN imported_access_bans b ON b.email = a.email
+          WHERE a.user_id = u.id
+      )
+)";
+
+fn session_departments(
+    row: &rusqlite::Row<'_>,
+    departments: usize,
+    verified: usize,
+) -> rusqlite::Result<Vec<String>> {
+    let mut departments = crate::access::from_row(row, departments)?;
+    departments.retain(|department| !crate::acl::is_big_five(department));
+    if row.get::<_, bool>(verified)? {
+        departments.push(crate::acl::BIG_FIVE.to_owned());
+        crate::access::sort_departments(&mut departments);
+    }
+    Ok(departments)
+}
+
 /// Mencari user aktif pemilik token. Masa sesi diperpanjang kalau sudah lewat
-/// separuh; nilai kedua bernilai `true` kalau perpanjangan itu terjadi.
-async fn session_user(state: &AppState, token: &str) -> Result<(Option<AuthUser>, bool), ApiError> {
+/// separuh, tetapi tidak melewati umur maksimum sejak masuk; nilai kedua bernilai
+/// `true` kalau perpanjangan itu terjadi.
+pub(crate) async fn session_user(
+    state: &AppState,
+    token: &str,
+) -> Result<(Option<AuthUser>, bool), ApiError> {
     let hash = token_hash(token);
-    let ttl = state.auth.session_hours * 3600;
+    let ttl = state.auth.session_ttl();
+    let max_age = state.auth.session_max_age();
     let user = state
         .db
         .call(move |c| {
             let now = now();
             let row = c
                 .query_row(
-                    "SELECT u.id, u.email, u.name, u.departments, u.role, s.expires_at
+                    &format!(
+                        "SELECT u.id, u.email, u.name, u.departments, u.role, s.expires_at, {BIG_FIVE_SESSION}, s.created_at + ?3
                      FROM sessions s JOIN users_with_access u ON u.id = s.user_id
-                     WHERE s.token_hash = ?1 AND s.expires_at > ?2 AND u.status = 'active'",
-                    params![hash, now],
+                     WHERE s.token_hash = ?1 AND s.expires_at > ?2 AND u.status = 'active'"
+                    ),
+                    params![hash, now, max_age],
                     |r| {
                         Ok((
                             AuthUser {
                                 id: r.get(0)?,
                                 email: r.get(1)?,
                                 name: r.get(2)?,
-                                departments: crate::access::from_row(r, 3)?,
+                                departments: session_departments(r, 3, 6)?,
                                 role: Role::parse(&r.get::<_, String>(4)?).unwrap_or(Role::User),
                             },
                             r.get::<_, i64>(5)?,
+                            r.get::<_, i64>(7)?,
                         ))
                     },
                 )
                 .optional()?;
             let mut extended = false;
-            if let Some((_, expires_at)) = &row
-                && expires_at - now < ttl / 2
-            {
-                extended = c.execute(
-                    "UPDATE sessions SET expires_at = ?1 WHERE token_hash = ?2",
-                    params![now + ttl, hash],
-                )? == 1;
+            // Batas `created_at + umur maksimum` membuat sesi tetap berakhir walaupun dipakai
+            // setiap hari. Setelah mencapai batas itu tidak ada lagi perpanjangan.
+            if let Some((_, expires_at, cap)) = &row {
+                let renewed = (now + ttl).min(*cap);
+                if expires_at - now < ttl / 2 && renewed > *expires_at {
+                    extended = c.execute(
+                        "UPDATE sessions SET expires_at = ?1 WHERE token_hash = ?2 AND expires_at < ?1",
+                        params![renewed, hash],
+                    )? == 1;
+                }
             }
-            Ok((row.map(|(u, _)| u), extended))
+            Ok((row.map(|(u, ..)| u), extended))
         })
         .await?;
     Ok(user)
@@ -283,13 +329,15 @@ pub async fn access_unchanged(
     let current = db
         .call(move |c| {
             Ok(c.query_row(
-                "SELECT u.departments, u.role
+                &format!(
+                    "SELECT u.departments, u.role, {BIG_FIVE_SESSION}
                  FROM sessions s JOIN users_with_access u ON u.id = s.user_id
-                 WHERE s.token_hash = ?1 AND s.expires_at > ?2 AND u.id = ?3 AND u.status = 'active'",
+                 WHERE s.token_hash = ?1 AND s.expires_at > ?2 AND u.id = ?3 AND u.status = 'active'"
+                ),
                 params![session, now(), id],
                 |r| {
                     Ok((
-                        crate::access::from_row(r, 0)?,
+                        session_departments(r, 0, 2)?,
                         Role::parse(&r.get::<_, String>(1)?).unwrap_or(Role::User),
                     ))
                 },
@@ -369,9 +417,181 @@ impl FromRequestParts<Arc<AppState>> for AdminUser {
 #[derive(Default)]
 pub struct LoginLimiter {
     attempts: Mutex<HashMap<String, (u32, i64)>>,
+    logins: Mutex<Buckets>,
+    registrations: Mutex<Buckets>,
+    rates: Rates,
+}
+
+/// Token bucket: `burst` percobaan sekaligus, lalu terisi `per_minute` per menit.
+#[derive(Clone, Copy)]
+struct Rate {
+    burst: f64,
+    per_minute: f64,
+}
+
+/// Jatah per perangkat dan jatah semua perangkat, dicek sebelum database dan Argon2, supaya
+/// alamat email yang berganti-ganti tidak bisa menyibukkan slot Argon2 atau memenuhi antrean
+/// pendaftaran. Masuk dan daftar punya jatah sendiri-sendiri.
+///
+/// Satu "perangkat" adalah satu alamat klien. Klien di belakang NAT atau proxy
+/// bisa tiba dari alamat yang sama, jadi jatah per perangkat harus cukup untuk banyak orang
+/// sekaligus. Tebakan password untuk satu akun tetap ditahan `MAX_FAILURES`.
+#[derive(Clone, Copy)]
+struct Rates {
+    login: Rate,
+    /// Di bawah kemampuan empat slot Argon2, tetapi jauh di atas pemakaian kantor, supaya
+    /// beberapa perangkat yang membanjir tidak mengunci semua orang.
+    login_total: Rate,
+    /// Cukup untuk beberapa orang di alamat yang sama, tetapi satu alamat tetap butuh hampir
+    /// sehari untuk memenuhi `MAX_PENDING`.
+    register: Rate,
+    register_total: Rate,
+}
+
+impl Default for Rates {
+    fn default() -> Self {
+        let rate = |burst, per_minute| Rate { burst, per_minute };
+        Self {
+            login: rate(60.0, 30.0),
+            login_total: rate(600.0, 600.0),
+            register: rate(10.0, 10.0 / 60.0),
+            register_total: rate(60.0, 1.0),
+        }
+    }
+}
+
+impl Rate {
+    /// Isi bucket pada `now`. Bucket yang belum pernah dipakai penuh.
+    fn level(self, bucket: Option<(f64, f64)>, now: f64) -> f64 {
+        bucket.map_or(self.burst, |(tokens, at)| {
+            (tokens + (now - at).max(0.0) * self.per_minute / 60.0).min(self.burst)
+        })
+    }
+
+    /// Detik sampai satu percobaan tersedia lagi.
+    fn wait(self, level: f64) -> u64 {
+        ((1.0 - level) * 60.0 / self.per_minute).ceil().max(1.0) as u64
+    }
+}
+
+#[derive(Debug, PartialEq)]
+enum Throttle {
+    Source(u64),
+    Total(u64),
+}
+
+/// Isi bucket total dan per perangkat: (sisa, detik terakhir dipakai).
+#[derive(Default)]
+struct Buckets {
+    total: Option<(f64, f64)>,
+    sources: HashMap<String, (f64, f64)>,
+}
+
+impl Buckets {
+    fn take(
+        &mut self,
+        source: &str,
+        now: f64,
+        per_source: Rate,
+        total: Rate,
+    ) -> Result<(), Throttle> {
+        let own = per_source.level(self.sources.get(source).copied(), now);
+        if own < 1.0 {
+            return Err(Throttle::Source(per_source.wait(own)));
+        }
+        let all = total.level(self.total, now);
+        if all < 1.0 {
+            return Err(Throttle::Total(total.wait(all)));
+        }
+        self.total = Some((all - 1.0, now));
+        if self.sources.len() >= MAX_TRACKED && !self.sources.contains_key(source) {
+            // Perangkat yang jatahnya sudah penuh lagi tidak perlu diingat.
+            self.sources
+                .retain(|_, bucket| per_source.level(Some(*bucket), now) < per_source.burst);
+        }
+        // Kalau masih penuh, perangkat baru hanya dibatasi jatah total.
+        if self.sources.len() < MAX_TRACKED || self.sources.contains_key(source) {
+            self.sources.insert(source.to_string(), (own - 1.0, now));
+        }
+        Ok(())
+    }
+}
+
+/// Detik monoton sejak pembatas pertama dipakai.
+fn clock() -> f64 {
+    static START: OnceLock<Instant> = OnceLock::new();
+    START.get_or_init(Instant::now).elapsed().as_secs_f64()
 }
 
 impl LoginLimiter {
+    /// Pembatas tanpa jatah per perangkat, untuk test yang tidak menguji jatah itu.
+    #[cfg(test)]
+    pub(crate) fn unlimited() -> Self {
+        let open = Rate {
+            burst: 1e9,
+            per_minute: 1e9,
+        };
+        Self {
+            rates: Rates {
+                login: open,
+                login_total: open,
+                register: open,
+                register_total: open,
+            },
+            ..Self::default()
+        }
+    }
+
+    /// Memakai satu jatah perangkat dan satu jatah total untuk percobaan masuk.
+    fn take_login(&self, device: &str) -> Result<(), ApiError> {
+        Self::take(
+            &self.logins,
+            device,
+            self.rates.login,
+            self.rates.login_total,
+        )
+    }
+
+    /// Memakai satu jatah perangkat dan satu jatah total untuk pendaftaran.
+    fn take_registration(&self, device: &str) -> Result<(), ApiError> {
+        let rates = &self.rates;
+        Self::take(
+            &self.registrations,
+            device,
+            rates.register,
+            rates.register_total,
+        )
+    }
+
+    fn take(
+        buckets: &Mutex<Buckets>,
+        device: &str,
+        per_source: Rate,
+        total: Rate,
+    ) -> Result<(), ApiError> {
+        let taken = match buckets.lock() {
+            Ok(mut buckets) => buckets.take(device, clock(), per_source, total),
+            Err(_) => Err(Throttle::Total(60)),
+        };
+        taken.map_err(|throttle| match throttle {
+            Throttle::Source(secs) => ApiError::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                format!(
+                    "Terlalu banyak percobaan dari perangkat ini. Coba lagi dalam {}.",
+                    if secs < 120 {
+                        format!("{secs} detik")
+                    } else {
+                        format!("{} menit", secs.div_ceil(60))
+                    }
+                ),
+            ),
+            Throttle::Total(_) => ApiError::new(
+                StatusCode::TOO_MANY_REQUESTS,
+                "Server sedang menerima terlalu banyak percobaan. Coba lagi sebentar lagi.",
+            ),
+        })
+    }
+
     /// Memesan satu percobaan sebelum password diverifikasi. Pemeriksaan dan
     /// penambahan terjadi dalam satu kunci, jadi request paralel tidak bisa
     /// melewati batas. Mengembalikan detik tersisa kalau email ini dikunci.
@@ -413,6 +633,21 @@ impl LoginLimiter {
         if let Ok(mut map) = self.attempts.lock() {
             map.remove(email);
         }
+    }
+}
+
+/// Alamat perangkat pengirim request, sama seperti pembatas pertanyaan tanpa login.
+pub struct Device(String);
+
+impl<S: Send + Sync> FromRequestParts<S> for Device {
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(parts: &mut Parts, _: &S) -> Result<Self, Self::Rejection> {
+        let peer = parts
+            .extensions
+            .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>()
+            .map(|info| info.0);
+        Ok(Device(crate::guest::device_key(peer, &parts.headers)))
     }
 }
 
@@ -467,6 +702,7 @@ pub struct RegisterRequest {
 
 pub async fn register(
     State(state): State<Arc<AppState>>,
+    Device(device): Device,
     Json(req): Json<RegisterRequest>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
     if state.auth.microsoft_full() {
@@ -475,6 +711,7 @@ pub async fn register(
             "Gunakan akun Microsoft kantor.",
         ));
     }
+    state.limiter.take_registration(&device)?;
     let name = req.name.trim().to_string();
     if !(2..=100).contains(&name.chars().count()) {
         return Err(ApiError::bad_request("Isi nama lengkap."));
@@ -485,13 +722,22 @@ pub async fn register(
         None | Some("") => None,
         Some(d) => Some(canonical_department(d, &state.auth.departments)?),
     };
+    // Antrean persetujuan yang penuh ditolak sebelum Argon2, lalu dicek lagi saat menyimpan.
+    if state.db.call(|c| Ok(pending_full(c)?)).await? {
+        return Err(registration_full());
+    }
     let hash = hash_blocking(req.password).await?;
 
     // Jawaban sama untuk email baru maupun yang sudah terdaftar, supaya halaman
     // daftar tidak bisa dipakai menebak siapa yang punya akun. Akun lama tidak diubah.
-    state
+    // Pengecualian yang diterima: tepat di batas antrean, pendaftaran berikutnya ditolak
+    // hanya kalau alamat sebelumnya memang baru.
+    let saved = state
         .db
         .call(move |c| {
+            if pending_full(c)? {
+                return Ok(false);
+            }
             c.execute(
                 "INSERT INTO users (email, name, password_hash, requested_department, created_at)
                  SELECT ?1, ?2, ?3, ?4, ?5
@@ -499,13 +745,32 @@ pub async fn register(
                  ON CONFLICT(email) DO NOTHING",
                 params![email, name, hash, department, now()],
             )?;
-            Ok(())
+            Ok(true)
         })
         .await?;
+    if !saved {
+        return Err(registration_full());
+    }
     Ok((
         StatusCode::CREATED,
         Json(serde_json::json!({ "message": REGISTER_MESSAGE })),
     ))
+}
+
+fn pending_full(c: &rusqlite::Connection) -> rusqlite::Result<bool> {
+    let pending: i64 = c.query_row(
+        "SELECT count(*) FROM users WHERE status = 'pending'",
+        [],
+        |r| r.get(0),
+    )?;
+    Ok(pending >= MAX_PENDING)
+}
+
+fn registration_full() -> ApiError {
+    ApiError::new(
+        StatusCode::SERVICE_UNAVAILABLE,
+        "Pendaftaran sedang penuh. Hubungi IT.",
+    )
 }
 
 const REGISTER_MESSAGE: &str = "Pendaftaran terkirim. Kamu bisa masuk setelah disetujui admin. \
@@ -519,9 +784,11 @@ pub struct LoginRequest {
 
 pub async fn login(
     State(state): State<Arc<AppState>>,
+    Device(device): Device,
     jar: CookieJar,
     Json(req): Json<LoginRequest>,
 ) -> Result<(CookieJar, Json<UserResponse>), ApiError> {
+    state.limiter.take_login(&device)?;
     // Alamat yang tidak mungkin punya akun ditolak sebelum dicatat dan sebelum Argon2.
     let email =
         normalize_email(&req.email, &state.auth.email_domain).map_err(|_| wrong_credentials())?;
@@ -900,6 +1167,52 @@ mod tests {
         for (o, h) in bad {
             assert!(!same_origin(o, h), "{o} seharusnya beda dengan {h}");
         }
+    }
+
+    #[test]
+    fn source_buckets_limit_each_device_and_all_devices() {
+        let one = Rate {
+            burst: 2.0,
+            per_minute: 60.0,
+        };
+        let all = Rate {
+            burst: 3.0,
+            per_minute: 6.0,
+        };
+        let mut b = Buckets::default();
+        assert_eq!(b.take("10.0.0.1", 0.0, one, all), Ok(()));
+        assert_eq!(b.take("10.0.0.1", 0.0, one, all), Ok(()));
+        assert_eq!(b.take("10.0.0.1", 0.0, one, all), Err(Throttle::Source(1)));
+        // Perangkat yang ditolak tidak memakai jatah total.
+        assert_eq!(b.take("10.0.0.2", 0.0, one, all), Ok(()));
+        assert_eq!(b.take("10.0.0.3", 0.0, one, all), Err(Throttle::Total(10)));
+        // Satu detik mengisi satu jatah perangkat, tetapi jatah total baru terisi setelah 10 detik.
+        assert_eq!(b.take("10.0.0.1", 1.0, one, all), Err(Throttle::Total(9)));
+        assert_eq!(b.take("10.0.0.3", 10.0, one, all), Ok(()));
+    }
+
+    #[test]
+    fn source_buckets_stay_bounded() {
+        let one = Rate {
+            burst: 1.0,
+            per_minute: 60.0,
+        };
+        let all = Rate {
+            burst: 1e9,
+            per_minute: 1e9,
+        };
+        let mut b = Buckets::default();
+        for i in 0..MAX_TRACKED {
+            assert_eq!(b.take(&format!("d{i}"), 0.0, one, all), Ok(()));
+        }
+        // Semua perangkat masih tertahan: perangkat baru hanya dibatasi jatah total.
+        assert_eq!(b.take("baru", 0.0, one, all), Ok(()));
+        assert_eq!(b.sources.len(), MAX_TRACKED);
+        assert_eq!(b.take("d0", 0.5, one, all), Err(Throttle::Source(1)));
+        // Setelah jatahnya penuh lagi, perangkat lama dilupakan dan yang baru dicatat.
+        assert_eq!(b.take("baru", 2.0, one, all), Ok(()));
+        assert_eq!(b.sources.len(), 1);
+        assert_eq!(b.take("baru", 2.0, one, all), Err(Throttle::Source(1)));
     }
 
     #[test]

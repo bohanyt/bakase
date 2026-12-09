@@ -12,7 +12,7 @@ pub struct AppCard {
     pub id: &'static str,
     pub name: &'static str,
     pub description: &'static str,
-    /// Belum bisa dipakai. Hanya admin yang melihat aplikasi yang belum siap.
+    /// Siap dipakai sesuai aturan akses. Aplikasi dalam uji coba hanya terlihat oleh admin.
     pub ready: bool,
 }
 
@@ -22,19 +22,23 @@ const APPS: &[AppCard] = &[
     AppCard {
         id: "laporan-it",
         name: "Laporan IT",
-        description: "Susun laporan harian dari catatanmu, periksa, lalu kirim ke GLPI.",
-        ready: false,
+        description: "Susun tiket GLPI dari ekspor WhatsApp, periksa, lalu kirim.",
+        ready: true,
     },
     AppCard {
         id: "counting-app",
         name: "Counting app",
         description: "Ubah Excel hasil counting jadi file yang siap di-upload ke app.",
-        ready: false,
+        ready: true,
     },
 ];
 
 fn allowed(app: &AppCard, user: &AuthUser) -> bool {
-    user.role == Role::Admin || app.ready
+    match app.id {
+        "laporan-it" => crate::laporan::aplikasi::boleh(user.role, &user.departments),
+        "counting-app" => crate::counting_app::boleh(user.role, &user.departments),
+        _ => user.role == Role::Admin || app.ready,
+    }
 }
 
 /// Aplikasi yang boleh dilihat `user`, urut seperti `APPS`.
@@ -62,10 +66,24 @@ mod tests {
     }
 
     #[test]
-    fn apps_that_are_not_ready_are_only_for_admins() {
-        assert!(visible(&user(Role::User)).is_empty());
-        let ids: Vec<_> = visible(&user(Role::Admin)).iter().map(|a| a.id).collect();
+    fn each_app_follows_its_access_department_and_admins_see_all() {
+        let mut it = user(Role::User);
+        it.departments = vec!["Review".into(), "iT".into()];
+        let apps = visible(&it);
+        assert_eq!(apps.len(), 1);
+        assert_eq!(apps[0].id, "laporan-it");
+        assert!(apps[0].ready);
+
+        it.departments = vec!["IT Support".into()];
+        assert!(visible(&it).is_empty());
+        it.departments = vec![" counting app ".into()];
+        let ids: Vec<_> = visible(&it).iter().map(|a| a.id).collect();
+        assert_eq!(ids, ["counting-app"]);
+        it.departments = vec!["Counting".into(), "app".into()];
+        assert!(visible(&it).is_empty());
+        it.role = Role::Admin;
+        it.departments.clear();
+        let ids: Vec<_> = visible(&it).iter().map(|a| a.id).collect();
         assert_eq!(ids, ["laporan-it", "counting-app"]);
-        assert!(APPS.iter().all(|a| !a.ready));
     }
 }

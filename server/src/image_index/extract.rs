@@ -45,9 +45,12 @@ impl Kind {
             _ => {
                 let mut head = [0; 16];
                 let length = File::open(path).and_then(|file| file.take(16).read(&mut head))?;
-                image::guess_format(&head[..length])
-                    .is_ok()
-                    .then_some(Self::Direct)
+                // Format yang dikenali dari isinya tetap harus bisa dibaca crate image.
+                match image::guess_format(&head[..length]) {
+                    Ok(format) if format.reading_enabled() => Some(Self::Direct),
+                    Ok(_) => Some(Self::Unsupported),
+                    Err(_) => None,
+                }
             }
         })
     }
@@ -93,7 +96,8 @@ pub(crate) fn allowed_size(width: u32, height: u32) -> bool {
 }
 
 fn unsupported(ext: &str) -> bool {
-    matches!(ext, "emf" | "wmf" | "svg" | "heic" | "heif" | "jp2" | "qoi")
+    matches!(ext, "emf" | "wmf" | "svg" | "heic" | "heif" | "jp2")
+        || ImageFormat::from_extension(ext).is_some_and(|format| !format.reading_enabled())
 }
 
 pub(super) fn user_image(bytes: Vec<u8>) -> Option<RgbImage> {
@@ -457,9 +461,14 @@ pub(crate) mod tests {
         check("x.PDF", |kind| matches!(kind, Some(Kind::Pdf)));
         check("x.xlsx", |kind| matches!(kind, Some(Kind::Xlsx)));
         check("x.svg", |kind| matches!(kind, Some(Kind::Unsupported)));
+        check("x.ico", |kind| matches!(kind, Some(Kind::Unsupported)));
+        check("x.tif", |kind| matches!(kind, Some(Kind::Direct)));
         check("x.doc", |kind| kind.is_none());
         std::fs::write(dir.0.join("x.unknown"), png(128, 128)).unwrap();
         check("x.unknown", |kind| matches!(kind, Some(Kind::Direct)));
+        // Header ICO tanpa ekstensi yang dikenal: formatnya tidak dibaca crate image.
+        std::fs::write(dir.0.join("ikon.bin"), [0, 0, 1, 0, 1, 0, 16, 16]).unwrap();
+        check("ikon.bin", |kind| matches!(kind, Some(Kind::Unsupported)));
     }
 
     #[test]

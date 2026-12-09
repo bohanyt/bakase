@@ -60,6 +60,17 @@ pub async fn middleware(mut req: Request, next: Next) -> Response {
             .is_some_and(|v| v.as_bytes() == b"200");
     let started = Instant::now();
     let mut res = next.run(req).await;
+    if seen.get().is_some()
+        && res
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .is_some_and(|value| value.as_bytes().starts_with(b"application/json"))
+    {
+        res.headers_mut().insert(
+            header::CACHE_CONTROL,
+            HeaderValue::from_static("private, no-store"),
+        );
+    }
     let status = res.status();
     if status.as_u16() < 400 {
         return res;

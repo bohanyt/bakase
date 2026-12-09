@@ -25,8 +25,8 @@ import {
   StopIcon,
   WarningCircleIcon,
 } from "@phosphor-icons/react";
-import { createContext, useContext, useEffect, useImperativeHandle, useMemo, useRef, useState, type ComponentProps, type FormEvent, type Ref } from "react";
-import { Block, Streamdown, defaultComponents, defaultRemarkPlugins, parseMarkdownIntoBlocks, type BlockProps, type ExtraProps } from "streamdown";
+import { createContext, memo, useContext, useEffect, useImperativeHandle, useMemo, useRef, useState, type ComponentProps, type FormEvent, type Ref } from "react";
+import { Block, Streamdown, defaultComponents, defaultRemarkPlugins, parseMarkdownIntoBlocks, type BlockProps, type ControlsConfig, type ExtraProps } from "streamdown";
 import { ANSWER_PLUGINS, mermaidOptions } from "./answerVisuals";
 import { api } from "./api";
 import { AnswerRunning } from "./answerRunning";
@@ -89,6 +89,11 @@ function CitationLink(props: ComponentProps<"a"> & ExtraProps) {
 }
 
 const ANSWER_COMPONENTS = { img: BlockedImage, a: CitationLink };
+const ANSWER_CONTROLS: ControlsConfig = {
+  table: { copy: true, download: false, fullscreen: false },
+  code: { copy: true, download: false },
+  mermaid: { copy: true, download: true, fullscreen: false, panZoom: false },
+};
 
 function MarkdownText({ text }: { text: string }) {
   const sources = useAuiState((s) => (s.message.metadata?.custom as AnswerMeta | undefined)?.sources);
@@ -111,7 +116,7 @@ function MarkdownText({ text }: { text: string }) {
             plugins={ANSWER_PLUGINS}
             mermaid={mermaid}
             components={ANSWER_COMPONENTS}
-            controls={{ table: { copy: true, download: false, fullscreen: false }, code: { copy: true, download: false }, mermaid: { copy: true, download: true, fullscreen: false, panZoom: false } }}
+            controls={ANSWER_CONTROLS}
           >
             {text}
           </Streamdown>
@@ -530,7 +535,7 @@ function FollowUpFromLogin() {
   return null;
 }
 
-export function ChatView({
+export const ChatView = memo(function ChatView({
   firstName,
   conversationId,
   initialMessages,
@@ -664,4 +669,4 @@ export function ChatView({
       </ReloadAnswerContext.Provider>
     </AssistantRuntimeProvider>
   );
-}
+});

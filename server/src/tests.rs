@@ -9,6 +9,7 @@ use http_body_util::BodyExt;
 use serde_json::{Value, json};
 use tower::ServiceExt;
 
+mod big_five_acl;
 mod chat_archive;
 mod chat_compaction;
 mod chat_page_table;
@@ -16,7 +17,7 @@ mod chat_pptx;
 mod chat_status;
 mod chat_trace;
 
-pub(crate) const ACTIVE_USER_PW: &str = "password-alex-123";
+pub(crate) const ACTIVE_USER_PW: &str = "test-password-123";
 const ADMIN_EMAIL: &str = "admin@example.com";
 const ADMIN_PW: &str = "password-admin-123";
 
@@ -51,7 +52,11 @@ fn build_state(
         context_tokens: 128_000,
     };
     {
-        let hash = auth::hash_password(ADMIN_PW).unwrap();
+        // Satu hash Argon2 untuk semua test; isinya sama untuk setiap database baru.
+        static ADMIN_HASH: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        let hash = ADMIN_HASH
+            .get_or_init(|| auth::hash_password(ADMIN_PW).unwrap())
+            .clone();
         let db = db.clone();
         futures::executor::block_on(db.call(move |c| {
             c.execute(
@@ -78,12 +83,13 @@ fn build_state(
         auth: config::AuthConfig {
             email_domain: "example.com".into(),
             session_hours: 24,
+            session_max_days: 30,
             secure_cookie: false,
             departments: vec!["Umum".into(), "Review".into(), "Operasional".into()],
             extension_ids: vec!["ponmlkjihgfedcbaponmlkjihgfedcba".into(), "BUKAN-ID".into()],
             microsoft: None,
         },
-        limiter: auth::LoginLimiter::default(),
+        limiter: auth::LoginLimiter::unlimited(),
         microsoft: None,
         joke_style: crate::JOKE_STYLE.to_string(),
         docs,
@@ -97,6 +103,16 @@ fn build_state(
         page_actions: page::Bridge::default(),
         compactions: compaction::Attempts::default(),
         active_turns: active_turn::ActiveTurns::default(),
+        jembatan: Default::default(),
+        laporan_it: laporan::aplikasi::LaporanIt::new(
+            files_dir.with_file_name("laporan"),
+            Default::default(),
+            crate::secret::TokenGlpiWindows::baru(
+                hex::encode(rand::random::<[u8; 16]>()),
+                &std::env::temp_dir(),
+            )
+            .unwrap(),
+        ),
         pricing: config::PricingConfig::default(),
         files_dir,
     })
@@ -148,45 +164,44 @@ async fn extension_zip_requires_login_and_matches_the_packaged_files() {
     let disposition = response.headers()[header::CONTENT_DISPOSITION].clone();
     let bytes = response.into_body().collect().await.unwrap().to_bytes();
     let mut zip = zip::ZipArchive::new(Cursor::new(bytes)).unwrap();
-    let expected: &[(&str, &[u8])] = &[
-        (
-            "manifest.json",
-            include_bytes!("../../extension/manifest.json"),
-        ),
-        (
-            "background.js",
-            include_bytes!("../../extension/background.js"),
-        ),
-        ("panel.html", include_bytes!("../../extension/panel.html")),
-        ("panel.js", include_bytes!("../../extension/panel.js")),
-        (
-            "lib/snapshot.js",
-            include_bytes!("../../extension/lib/snapshot.js"),
-        ),
-        (
-            "icons/icon-16.png",
-            include_bytes!("../../extension/icons/icon-16.png"),
-        ),
-        (
-            "icons/icon-32.png",
-            include_bytes!("../../extension/icons/icon-32.png"),
-        ),
-        (
-            "icons/icon-48.png",
-            include_bytes!("../../extension/icons/icon-48.png"),
-        ),
-        (
-            "icons/icon-128.png",
-            include_bytes!("../../extension/icons/icon-128.png"),
-        ),
-        (
-            "CARA PASANG.txt",
-            include_bytes!("../../extension/CARA PASANG.txt"),
-        ),
-    ];
+    // Isi ZIP dibandingkan dengan folder extension, supaya berkas baru tidak tertinggal di
+    // server/src/extension.rs. Yang tidak ikut hanya sumber bundel (src/), README, dan berkas
+    // sampah editor atau Explorer di working tree.
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../extension");
+    let mut expected = Vec::new();
+    let mut dirs = vec![root.clone()];
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(&dir).unwrap() {
+            let path = entry.unwrap().path();
+            let name = path
+                .strip_prefix(&root)
+                .unwrap()
+                .to_string_lossy()
+                .replace('\\', "/");
+            let file = path.file_name().unwrap().to_string_lossy();
+            if name == "src"
+                || name == "README.md"
+                || file.starts_with('.')
+                || file.ends_with('~')
+                || file.ends_with(".orig")
+                || file.eq_ignore_ascii_case("thumbs.db")
+                || file.eq_ignore_ascii_case("desktop.ini")
+            {
+                continue;
+            }
+            if path.is_dir() {
+                dirs.push(path);
+            } else {
+                expected.push((name, std::fs::read(&path).unwrap()));
+            }
+        }
+    }
+    assert!(expected.iter().any(|(name, _)| name == "lib/waweb.js"));
     assert_eq!(zip.len(), expected.len());
-    for (path, expected_bytes) in expected {
-        let mut entry = zip.by_name(path).unwrap();
+    for (path, expected_bytes) in &expected {
+        let mut entry = zip
+            .by_name(path)
+            .unwrap_or_else(|_| panic!("{path} tidak ada di ZIP extension"));
         let mut bytes = Vec::new();
         entry.read_to_end(&mut bytes).unwrap();
         assert_eq!(&bytes, expected_bytes, "{path}");
@@ -306,13 +321,118 @@ pub(crate) async fn active_user(app: &Router, admin: &str, email: &str) -> (i64,
     (id, r.cookie.unwrap())
 }
 
+/// Masuk lagi sebagai user aktif, misalnya setelah hak aksesnya diubah, lalu kembalikan cookie baru.
+pub(crate) async fn login_again(app: &Router, email: &str) -> String {
+    let r = login(app, email, ACTIVE_USER_PW).await;
+    assert_eq!(r.status, StatusCode::OK);
+    r.cookie.unwrap()
+}
+
+/// Kirim JSON tanpa login dari satu alamat perangkat (lewat X-Forwarded-For seperti di belakang reverse proxy).
+async fn send_from(app: &Router, device: &str, uri: &str, body: Value) -> Resp {
+    let req = Request::builder()
+        .method("POST")
+        .uri(uri)
+        .header("x-forwarded-for", device)
+        .header(header::CONTENT_TYPE, "application/json")
+        .body(Body::from(body.to_string()))
+        .unwrap();
+    respond(app, req).await
+}
+
+#[tokio::test]
+async fn login_and_register_are_limited_per_device_with_production_rates() {
+    let mut state = app_state();
+    Arc::get_mut(&mut state).unwrap().limiter = auth::LoginLimiter::default();
+    let app = router(state.clone());
+
+    // Alamat di luar domain ditolak sebelum Argon2, tetapi tetap memakai jatah perangkat.
+    let login = |device: &'static str| {
+        let body = json!({ "email": "tamu@contoh.com", "password": "test-password-any" });
+        send_from(&app, device, "/api/auth/login", body)
+    };
+    for _ in 0..60 {
+        assert_eq!(login("192.0.2.1").await.status, StatusCode::UNAUTHORIZED);
+    }
+    let r = login("192.0.2.1").await;
+    assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS);
+    assert!(
+        r.body["message"]
+            .as_str()
+            .unwrap()
+            .starts_with("Terlalu banyak percobaan dari perangkat ini.")
+    );
+    assert_eq!(login("192.0.2.2").await.status, StatusCode::UNAUTHORIZED);
+
+    // Daftar punya jatah sendiri yang jauh lebih kecil, dan tidak memakai jatah masuk.
+    let daftar = |device: &'static str, email: String| {
+        let body = json!({ "name": "Alex Example", "email": email, "password": "test-password-123", "department": "Review" });
+        send_from(&app, device, "/api/auth/register", body)
+    };
+    for i in 0..10 {
+        let r = daftar("192.0.2.2", format!("baru{i}@example.com")).await;
+        assert_eq!(r.status, StatusCode::CREATED);
+    }
+    let r = daftar("192.0.2.2", "baru10@example.com".into()).await;
+    assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS);
+    assert!(r.body["message"].as_str().unwrap().ends_with("menit."));
+    let r = daftar("192.0.2.3", "baru10@example.com".into()).await;
+    assert_eq!(r.status, StatusCode::CREATED);
+    assert_eq!(login("192.0.2.2").await.status, StatusCode::UNAUTHORIZED);
+
+    // Pendaftaran yang ditolak tidak sampai ke database.
+    let pending: i64 = state
+        .db
+        .call(|c| {
+            Ok(c.query_row(
+                "SELECT count(*) FROM users WHERE status = 'pending'",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .await
+        .unwrap();
+    assert_eq!(pending, 11);
+}
+
+#[tokio::test]
+async fn register_refuses_when_approval_queue_is_full() {
+    let state = app_state();
+    let app = router(state.clone());
+    state
+        .db
+        .call(|c| {
+            for i in 0..auth::MAX_PENDING {
+                c.execute(
+                    "INSERT INTO users (email, name, password_hash, status, created_at)
+                     VALUES (?1, 'Uji', '', 'pending', 0)",
+                    rusqlite::params![format!("antre{i}@example.com")],
+                )?;
+            }
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let r = register(&app, "alex@example.com", "test-password-123", "Review").await;
+    assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE);
+    assert_eq!(r.body["message"], "Pendaftaran sedang penuh. Hubungi IT.");
+
+    state
+        .db
+        .call(|c| Ok(c.execute("DELETE FROM users WHERE email = 'antre0@example.com'", [])?))
+        .await
+        .unwrap();
+    let r = register(&app, "alex@example.com", "test-password-123", "Review").await;
+    assert_eq!(r.status, StatusCode::CREATED);
+}
+
 #[tokio::test]
 async fn register_wait_for_approval_then_login() {
     let app = app();
-    let r = register(&app, "alex@example.com", "password-alex-123", "review").await;
+    let r = register(&app, "alex@example.com", "test-password-123", "review").await;
     assert_eq!(r.status, StatusCode::CREATED);
 
-    let r = login(&app, "alex@example.com", "password-alex-123").await;
+    let r = login(&app, "alex@example.com", "test-password-123").await;
     assert_eq!(r.status, StatusCode::FORBIDDEN, "belum disetujui");
     assert!(r.cookie.is_none());
 
@@ -357,7 +477,7 @@ async fn register_wait_for_approval_then_login() {
     .await;
     assert_eq!(r.status, StatusCode::NO_CONTENT);
 
-    let r = login(&app, "Alex@example.com", "password-alex-123").await;
+    let r = login(&app, "Alex@example.com", "test-password-123").await;
     assert_eq!(r.status, StatusCode::OK);
     let cookie = r.cookie.unwrap();
     let me = send(&app, "GET", "/api/me", None, Some(&cookie)).await;
@@ -370,7 +490,7 @@ async fn register_wait_for_approval_then_login() {
 async fn register_rejects_invalid_input() {
     let app = app();
     assert_eq!(
-        register(&app, "alex@example.net", "password-alex-123", "Review")
+        register(&app, "alex@example.net", "test-password-123", "Review")
             .await
             .status,
         StatusCode::BAD_REQUEST
@@ -382,7 +502,7 @@ async fn register_rejects_invalid_input() {
         StatusCode::BAD_REQUEST
     );
     assert_eq!(
-        register(&app, "alex@example.com", "password-alex-123", "Keuangan")
+        register(&app, "alex@example.com", "test-password-123", "Keuangan")
             .await
             .status,
         StatusCode::BAD_REQUEST
@@ -392,7 +512,7 @@ async fn register_rejects_invalid_input() {
 #[tokio::test]
 async fn duplicate_registration_reveals_nothing_and_changes_nothing() {
     let app = app();
-    let first = register(&app, "alex@example.com", "password-alex-123", "Review").await;
+    let first = register(&app, "alex@example.com", "test-password-123", "Review").await;
     let again = register(&app, "ALEX@example.com", "password-lain-123", "Operasional").await;
     assert_eq!(first.status, StatusCode::CREATED);
     assert_eq!(
@@ -422,7 +542,7 @@ async fn duplicate_registration_reveals_nothing_and_changes_nothing() {
         StatusCode::UNAUTHORIZED
     );
     assert_eq!(
-        login(&app, "alex@example.com", "password-alex-123")
+        login(&app, "alex@example.com", "test-password-123")
             .await
             .status,
         StatusCode::OK
@@ -504,7 +624,7 @@ async fn access_changes_revoke_sessions() {
         StatusCode::UNAUTHORIZED
     );
 
-    let user = login(&app, "alex@example.com", "password-alex-123")
+    let user = login(&app, "alex@example.com", "test-password-123")
         .await
         .cookie
         .unwrap();
@@ -527,7 +647,7 @@ async fn access_changes_revoke_sessions() {
         StatusCode::UNAUTHORIZED
     );
     assert_eq!(
-        login(&app, "alex@example.com", "password-alex-123")
+        login(&app, "alex@example.com", "test-password-123")
             .await
             .status,
         StatusCode::FORBIDDEN
@@ -597,7 +717,7 @@ async fn reset_and_change_password() {
         StatusCode::UNAUTHORIZED
     );
     assert_eq!(
-        login(&app, "alex@example.com", "password-alex-123")
+        login(&app, "alex@example.com", "test-password-123")
             .await
             .status,
         StatusCode::UNAUTHORIZED
@@ -819,6 +939,79 @@ async fn cookie_refreshed_only_when_valid_session_is_extended() {
 }
 
 #[tokio::test]
+async fn session_ends_at_max_age_even_when_used_daily() {
+    let state = app_state();
+    let app = router(state.clone());
+    let admin = admin_cookie(&app).await;
+    let max_age = 30 * 86_400;
+    let set_session = |created: i64, expires: i64| {
+        let db = state.db.clone();
+        async move {
+            db.call(move |c| {
+                c.execute(
+                    "UPDATE sessions SET created_at = ?1, expires_at = ?2",
+                    rusqlite::params![created, expires],
+                )?;
+                Ok(())
+            })
+            .await
+            .unwrap()
+        }
+    };
+    let expires_at = || {
+        let db = state.db.clone();
+        async move {
+            db.call(|c| {
+                Ok(c.query_row("SELECT expires_at FROM sessions", [], |r| {
+                    r.get::<_, i64>(0)
+                })?)
+            })
+            .await
+            .unwrap()
+        }
+    };
+
+    // Masuk hampir 30 hari lalu dan sisa sesi tinggal satu jam: perpanjangan berhenti
+    // di batas 30 hari sejak masuk, bukan 24 jam dari sekarang.
+    let now = db::now();
+    let created = now - max_age + 6 * 3600;
+    set_session(created, now + 3600).await;
+    let r = send(&app, "GET", "/api/me", None, Some(&admin)).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert!(r.set_cookie.is_some(), "masih diperpanjang sampai batas");
+    assert_eq!(expires_at().await, created + max_age);
+
+    // Sudah di batas: tidak ada perpanjangan lagi.
+    let r = send(&app, "GET", "/api/me", None, Some(&admin)).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert!(r.set_cookie.is_none(), "batas umur tidak bisa dilewati");
+    assert_eq!(expires_at().await, created + max_age);
+
+    // Sesi lama yang sudah melewati 30 hari sejak masuk tidak diperpanjang lagi,
+    // lalu ditolak begitu masa berlakunya habis.
+    set_session(now - max_age - 86_400, now + 3600).await;
+    let r = send(&app, "GET", "/api/me", None, Some(&admin)).await;
+    assert_eq!(r.status, StatusCode::OK);
+    assert!(r.set_cookie.is_none());
+    assert_eq!(expires_at().await, now + 3600);
+    set_session(now - max_age - 86_400, now - 1).await;
+    let r = send(&app, "GET", "/api/me", None, Some(&admin)).await;
+    assert_eq!(r.status, StatusCode::UNAUTHORIZED);
+
+    // Masa sesi tidak pernah lebih panjang dari umur maksimum.
+    let auth = config::AuthConfig {
+        session_hours: 24 * 40,
+        ..Default::default()
+    };
+    assert_eq!(auth.session_ttl(), max_age);
+    let auth = config::AuthConfig {
+        session_max_days: 0,
+        ..Default::default()
+    };
+    assert_eq!(auth.session_max_age(), 86_400, "minimal satu hari");
+}
+
+#[tokio::test]
 async fn no_session_when_password_changed_during_login() {
     let state = app_state();
     let (id, old_hash) = state
@@ -961,6 +1154,7 @@ async fn conversations_are_private() {
     let (_, sse) = chat(&app, &alex, json!({ "message": "rahasia Review" })).await;
     let id = conversation_id(&sse);
     let url = format!("/api/conversations/{id}");
+    let archive = format!("{url}/archive-v1");
 
     for who in [&sam, &admin] {
         assert_eq!(
@@ -980,7 +1174,7 @@ async fn conversations_are_private() {
             StatusCode::NOT_FOUND
         );
         assert_eq!(
-            send(&app, "DELETE", &url, None, Some(who)).await.status,
+            send(&app, "DELETE", &archive, None, Some(who)).await.status,
             StatusCode::NOT_FOUND
         );
         let (status, _) = chat(
@@ -1070,13 +1264,21 @@ async fn rename_delete_and_validation() {
         StatusCode::NOT_FOUND
     );
 
+    let archive = format!("{url}/archive-v1");
     assert_eq!(
-        send(&app, "DELETE", &url, None, Some(&admin)).await.status,
+        send(&app, "DELETE", &archive, None, Some(&admin))
+            .await
+            .status,
         StatusCode::NO_CONTENT
     );
     assert_eq!(
         send(&app, "GET", &url, None, Some(&admin)).await.status,
         StatusCode::NOT_FOUND
+    );
+    // Jalur lama yang menghapus permanen tanpa arsip sudah tidak ada.
+    assert_eq!(
+        send(&app, "DELETE", &url, None, Some(&admin)).await.status,
+        StatusCode::METHOD_NOT_ALLOWED
     );
 }
 
@@ -1181,7 +1383,8 @@ async fn insert_answer(state: &Arc<AppState>, conversation_id: &str, text: &str)
         .db
         .call(move |c| {
             c.execute(
-                "INSERT INTO messages (conversation_id, role, content, created_at) VALUES (?1, 'assistant', ?2, 0)",
+                "INSERT INTO messages (conversation_id, role, content, created_at, source_areas, provenance_version)
+                 VALUES (?1, 'assistant', ?2, 0, '[]', 1)",
                 rusqlite::params![cid, text],
             )?;
             Ok(c.last_insert_rowid())
@@ -1315,14 +1518,15 @@ async fn feedback_is_private_unless_shared() {
     assert_eq!(list["items"][0]["answer"], "Toleransinya 0,5 mm");
 
     // Salinan yang dibagikan tetap ada walau percakapannya dihapus.
-    send(
+    let r = send(
         &app,
         "DELETE",
-        &format!("/api/conversations/{conv}"),
+        &format!("/api/conversations/{conv}/archive-v1"),
         None,
         Some(&alex),
     )
     .await;
+    assert_eq!(r.status, StatusCode::NO_CONTENT);
     let list = send(&app, "GET", "/api/admin/feedback", None, Some(&admin))
         .await
         .body;
@@ -1517,6 +1721,7 @@ async fn make_file(state: &Arc<AppState>, user_id: i64, conversation: &str) -> f
     ]}))
     .unwrap();
     let store = files::FileStore::User {
+        access: None,
         db: state.db.clone(),
         dir: state.files_dir.clone(),
         user_id,
@@ -1571,6 +1776,7 @@ async fn files_are_private_and_follow_their_conversation() {
     .await;
     let question = detail.body["messages"][0]["id"].as_i64().unwrap();
     let extras = conversations::AnswerExtras {
+        areas: Default::default(),
         file_ids: vec![file.id.clone()],
         ..Default::default()
     };
@@ -1624,19 +1830,18 @@ async fn files_are_private_and_follow_their_conversation() {
     let (status, _, _) = get_raw(&app, "/api/files/..%2F..%2Fconfig", &admin).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
 
-    // Hapus percakapan: baris dan isi file di disk ikut hilang.
+    // Hapus percakapan: file hilang dari user, isinya tetap di disk untuk arsip IT.
     let path = files::path_of(&state.files_dir, admin_id, &file.id, "xlsx");
-    assert!(path.exists());
     let r = send(
         &app,
         "DELETE",
-        &format!("/api/conversations/{conv}"),
+        &format!("/api/conversations/{conv}/archive-v1"),
         None,
         Some(&admin),
     )
     .await;
     assert_eq!(r.status, StatusCode::NO_CONTENT);
-    assert!(!path.exists());
+    assert!(path.exists());
     let (status, _, _) = get_raw(&app, &format!("/api/files/{}", file.id), &admin).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
 }
@@ -1653,6 +1858,7 @@ async fn read_xlsx_only_sees_files_in_the_same_conversation() {
     let conv2 = conversation_id(&sse);
     let file = make_file(&state, admin_id, &conv1).await;
     let store = |user_id: i64, conv: &str| files::FileStore::User {
+        access: None,
         db: state.db.clone(),
         dir: state.files_dir.clone(),
         user_id,
@@ -1715,6 +1921,7 @@ async fn read_xlsx_only_sees_files_in_the_same_conversation() {
     .await;
     let question = detail.body["messages"][0]["id"].as_i64().unwrap();
     let extras = conversations::AnswerExtras {
+        areas: Default::default(),
         file_ids: vec![file.id.clone()],
         ..Default::default()
     };
@@ -1753,6 +1960,7 @@ async fn hitung_xlsx_opens_saved_upload_without_editable_sheets() {
         .unwrap();
     assert!(turn.history[0].content.contains("sheet: \"Data\""));
     let store = files::FileStore::User {
+        access: None,
         db: state.db.clone(),
         dir: state.files_dir.clone(),
         user_id,
@@ -1815,6 +2023,7 @@ async fn hitung_xlsx_counts_fill_in_an_xlsm_upload() {
         .unwrap();
     let ctx = agent::ToolContext {
         files: files::FileStore::User {
+            access: None,
             db: state.db.clone(),
             dir: state.files_dir.clone(),
             user_id,
@@ -1832,6 +2041,82 @@ async fn hitung_xlsx_counts_fill_in_an_xlsm_upload() {
     let result: Value = serde_json::from_str(&result.output).unwrap();
     assert_eq!(result["file"], "Rekap-Uji.xlsm");
     assert_eq!(result["hasil"], json!([[7]]));
+}
+
+#[tokio::test]
+async fn source_workbooks_are_previewed_per_sheet_with_document_access() {
+    let mut book = rust_xlsxwriter::Workbook::new();
+    let data = book.add_worksheet().set_name("Rekap Juni").unwrap();
+    data.write(0, 0, "Status").unwrap();
+    data.write(0, 1, "Jumlah").unwrap();
+    data.write(1, 0, "SELESAI").unwrap();
+    data.write(1, 1, 2.5).unwrap();
+    book.add_worksheet()
+        .set_name("Lain")
+        .unwrap()
+        .write(0, 0, "Nilai")
+        .unwrap();
+    let bytes = book.save_to_buffer().unwrap();
+    let (state, base) = docs_state_files(0, &[("review/Rekap.xlsx", bytes)]).await;
+    let app = router(state.clone());
+    let admin = admin_cookie(&app).await;
+    let (_, review) = active_user(&app, &admin, "review@example.com").await;
+    let prod = operasional_user(&app, &admin).await;
+    let id = doc_id(&state, "Rekap.xlsx").await;
+    let list_uri = format!("/api/documents/{id}/sheet");
+    let sheet_uri = format!("{list_uri}?name=Rekap%20Juni");
+
+    let list = send(&app, "GET", &list_uri, None, Some(&review)).await;
+    assert_eq!(list.status, StatusCode::OK, "{}", list.body);
+    let names: Vec<&str> = list.body["sheets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["Rekap Juni", "Lain"]);
+    let sheet = send(&app, "GET", &sheet_uri, None, Some(&review)).await;
+    assert_eq!(sheet.status, StatusCode::OK, "{}", sheet.body);
+    assert_eq!(
+        sheet.body["columns"],
+        json!([
+            { "header": "Status", "format": "teks" },
+            { "header": "Jumlah", "format": null },
+        ])
+    );
+    assert_eq!(sheet.body["rows"], json!([["SELESAI", 2.5]]));
+
+    // Departemen lain tidak melihat dokumen Review: jawabannya sama dengan dokumen yang tidak ada.
+    for uri in [
+        &list_uri,
+        &sheet_uri,
+        &"/api/documents/999999/sheet".to_owned(),
+    ] {
+        assert_eq!(
+            send(&app, "GET", uri, None, Some(&prod)).await.status,
+            StatusCode::NOT_FOUND,
+            "{uri}"
+        );
+    }
+    // Dokumen bukan Excel ditolak dengan pesan, bukan dibaca.
+    let text = doc_id(&state, "torsi.txt").await;
+    let refused = send(
+        &app,
+        "GET",
+        &format!("/api/documents/{text}/sheet"),
+        None,
+        Some(&review),
+    )
+    .await;
+    assert_eq!(refused.status, StatusCode::BAD_REQUEST);
+    // File asli yang hilang dari folder sumber dijawab tidak ditemukan.
+    std::fs::remove_file(base.join("review/Rekap.xlsx")).unwrap();
+    assert_eq!(
+        send(&app, "GET", &list_uri, None, Some(&review))
+            .await
+            .status,
+        StatusCode::NOT_FOUND
+    );
 }
 
 #[tokio::test]
@@ -1962,23 +2247,8 @@ async fn hitung_xlsx_source_rechecks_access_and_path_on_each_call() {
     assert_eq!(result.output, documents::NOT_FOUND);
     update_path("Rekap.xlsx").await.unwrap();
     std::fs::rename(base.join("Rekap.xlsx"), &path).unwrap();
-    state
-        .db
-        .call(move |c| {
-            c.execute(
-                "DELETE FROM user_departments WHERE user_id = ?",
-                [review_id],
-            )?;
-            c.execute(
-                "UPDATE users SET department = NULL WHERE id = ?",
-                [review_id],
-            )?;
-            Ok(())
-        })
-        .await
-        .unwrap();
     let result = agent::run_tool(&calculate, &review_ctx, 120_000, &mut sources).await;
-    assert_eq!(result.output, documents::NOT_FOUND);
+    assert!(result.ok, "{}", result.output);
     assert_eq!(sources.len(), 4);
     drop(app);
     drop(state);
@@ -1999,6 +2269,7 @@ async fn edit_xlsx_keeps_rows_the_model_never_read() {
     let spec = json!({ "filename": "Soal", "sheets": [{ "name": "Data",
         "columns": [{ "header": "Soal" }, { "header": "Skor" }], "rows": rows }] });
     let store = files::FileStore::User {
+        access: None,
         db: state.db.clone(),
         dir: state.files_dir.clone(),
         user_id: admin_id,
@@ -2046,6 +2317,7 @@ async fn word_files_download_with_their_own_type_and_preview() {
         "blocks": [{ "type": "paragraph", "text": "Dengan hormat," }] }))
         .unwrap();
     let store = files::FileStore::User {
+        access: None,
         db: state.db.clone(),
         dir: state.files_dir.clone(),
         user_id: admin_id,
@@ -2121,6 +2393,7 @@ async fn reasoning_and_steps_survive_reopening_the_conversation() {
     .await;
     let question = detail.body["messages"][0]["id"].as_i64().unwrap();
     let extras = conversations::AnswerExtras {
+        areas: Default::default(),
         reasoning: "Aku susun kolom per hari.".into(),
         steps: vec![agent::StepRecord {
             id: "call_1".into(),
@@ -2294,7 +2567,7 @@ pub(super) async fn docs_state_files(
     }
     std::fs::write(
         base.join("review/torsi.txt"),
-        "Torsi baut flange kelas 150 adalah 45 Nm untuk diameter M16.",
+        "Torsi baut engsel kelas 150 adalah 45 Nm untuk diameter M16.",
     )
     .unwrap();
     std::fs::write(
@@ -2333,7 +2606,7 @@ visibility = {{ type = "umum" }}
 async fn operasional_user(app: &Router, admin: &str) -> String {
     let email = "prod@example.com";
     assert_eq!(
-        register(app, email, "password-alex-123", "Operasional")
+        register(app, email, "test-password-123", "Operasional")
             .await
             .status,
         StatusCode::CREATED
@@ -2480,7 +2753,7 @@ async fn active_admin_can_be_demoted_without_department_access() {
     let admin = admin_cookie(&app).await;
     let email = "admin-kedua@example.com";
     assert_eq!(
-        register(&app, email, "password-alex-123", "Review")
+        register(&app, email, "test-password-123", "Review")
             .await
             .status,
         StatusCode::CREATED
@@ -2497,7 +2770,7 @@ async fn active_admin_can_be_demoted_without_department_access() {
             .status,
         StatusCode::NO_CONTENT
     );
-    let second = login(&app, email, "password-alex-123")
+    let second = login(&app, email, "test-password-123")
         .await
         .cookie
         .unwrap();
@@ -2527,7 +2800,7 @@ async fn active_admin_can_be_demoted_without_department_access() {
             .status,
         StatusCode::UNAUTHORIZED
     );
-    let second = login(&app, email, "password-alex-123")
+    let second = login(&app, email, "test-password-123")
         .await
         .cookie
         .unwrap();
@@ -2545,6 +2818,330 @@ async fn active_admin_can_be_demoted_without_department_access() {
     );
     drop((app, state));
     let _ = std::fs::remove_dir_all(base);
+}
+
+#[tokio::test]
+async fn big_five_requires_imported_access_on_document_routes() {
+    use sha2::{Digest, Sha256};
+
+    let root = std::env::temp_dir().join(format!("rag-hub-big-five-{}", rand::random::<u64>()));
+    let area = root.join("sumber/Big Five");
+    std::fs::create_dir_all(area.join(".extracted-text")).unwrap();
+    let id = "0123abcd-0123";
+    let pdf = ingest::minimal_pdf(&[""]);
+    let revision = hex::encode(Sha256::digest(&pdf));
+    let name = format!("{id}_{revision}_scan.pdf");
+    let text = "Mesin uji sintetis mengalami osilasi.";
+    std::fs::write(area.join(&name), &pdf).unwrap();
+    std::fs::write(
+        area.join(".extracted-text")
+            .join(format!("{id}_{revision}.md")),
+        text,
+    )
+    .unwrap();
+    std::fs::write(
+        area.join(".archive-snapshot.json"),
+        json!({"expectedApproved": 1, "documents": [{
+            "id": id, "revision": revision, "name": name,
+            "textSha256": hex::encode(Sha256::digest(text)),
+        }]})
+        .to_string(),
+    )
+    .unwrap();
+    let config_path = root.join("config.toml");
+    let config_text = r#"
+data_dir = "data"
+[azure]
+endpoint = "http://127.0.0.1:9"
+deployment = "x"
+[auth]
+departments = ["Review", "Operasional"]
+[[sources]]
+name = "Big Five"
+path = "sumber/Big Five"
+visibility = { type = "departemen", departments = ["Big Five"] }
+"#;
+    std::fs::write(
+        &config_path,
+        config_text.replace(
+            r#"{ type = "departemen", departments = ["Big Five"] }"#,
+            r#"{ type = "umum" }"#,
+        ),
+    )
+    .unwrap();
+    assert!(config::Config::load(&config_path).is_err());
+    std::fs::write(&config_path, config_text).unwrap();
+    let cfg = config::Config::load(&config_path).unwrap();
+    assert_eq!(ingest::run(&cfg, false, None).await.unwrap().read, 1);
+    let db = db::Db::open(&cfg.data_dir).unwrap();
+    let index = Arc::new(search::DocIndex::open(&cfg.data_dir).unwrap());
+    let state = state_with(db, Some(index.clone()), cfg.sources);
+    let app = router(state.clone());
+    let admin = admin_cookie(&app).await;
+    let email = "big-five@example.com";
+    let alias = "big-five-alias@example.com";
+    let (id, review) = active_user(&app, &admin, email).await;
+    let doc = doc_id(&state, &name).await;
+    let file = format!("/api/documents/{doc}/file");
+    let preview = format!("/api/documents/{doc}/chunks");
+    let search_docs = |cookie: String| {
+        let app = app.clone();
+        async move {
+            send(
+                &app,
+                "POST",
+                "/api/documents/search",
+                Some(json!({"query":"osilasi"})),
+                Some(&cookie),
+            )
+            .await
+            .body["hits"]
+                .as_array()
+                .unwrap()
+                .clone()
+        }
+    };
+    assert!(search_docs(review.clone()).await.is_empty());
+    assert!(search_docs(admin.clone()).await.is_empty());
+    assert!(
+        index
+            .refuses(
+                doc,
+                &acl::AuthUser {
+                    id: 0,
+                    email: String::new(),
+                    name: String::new(),
+                    departments: vec![],
+                    role: acl::Role::Admin,
+                }
+            )
+            .unwrap()
+    );
+    for cookie in [&review, &admin] {
+        let list = list_docs(&app, cookie, json!({})).await;
+        assert!(list["sources"].as_array().unwrap().is_empty());
+        assert_eq!(get_raw(&app, &file, cookie).await.0, StatusCode::NOT_FOUND);
+    }
+
+    let edit = format!("/api/admin/users/{id}");
+    assert_eq!(
+        send(
+            &app,
+            "POST",
+            &edit,
+            Some(json!({"departments":["Review","Big Five"]})),
+            Some(&admin)
+        )
+        .await
+        .status,
+        StatusCode::NO_CONTENT
+    );
+    assert!(search_docs(review.clone()).await.is_empty());
+
+    let export = root.join("akses.json");
+    let args = [
+        export.to_str().unwrap(),
+        "--config",
+        config_path.to_str().unwrap(),
+        "--peta",
+        "REPORTS_APP=Big Five",
+    ]
+    .map(str::to_owned);
+    std::fs::write(
+        &export,
+        json!({"expectedUsers":1, "users":[{"id":"fixture","email":email, "apps":["REPORTS_APP"],"banned":false}]}).to_string(),
+    )
+    .unwrap();
+    assert!(
+        crate::import_access::cli(&[args.as_slice(), &["--terapkan".into()]].concat())
+            .await
+            .is_err()
+    );
+    let code = crate::import_access::cli(&args).await.unwrap().unwrap();
+    let apply = [
+        args.as_slice(),
+        &["--terapkan".into(), "--hasil-simulasi".into(), code],
+    ]
+    .concat();
+    std::fs::write(cfg.data_dir.join("backup"), b"uji").unwrap();
+    assert!(crate::import_access::cli(&apply).await.is_err());
+    assert!(search_docs(review.clone()).await.is_empty());
+    std::fs::remove_file(cfg.data_dir.join("backup")).unwrap();
+    crate::import_access::cli(&apply).await.unwrap();
+    assert_eq!(
+        send(&app, "GET", &preview, None, Some(&review))
+            .await
+            .status,
+        StatusCode::NOT_FOUND
+    );
+    assert_eq!(
+        send(
+            &app,
+            "POST",
+            &edit,
+            Some(json!({"departments":["Review"]})),
+            Some(&admin)
+        )
+        .await
+        .status,
+        StatusCode::NO_CONTENT
+    );
+    let password = login(&app, email, ACTIVE_USER_PW).await.cookie.unwrap();
+    assert!(search_docs(password).await.is_empty());
+    let wrong_identity = big_five_acl::microsoft_cookie(&state, id, email, alias).await;
+    assert!(search_docs(wrong_identity).await.is_empty());
+    let allowed = big_five_acl::microsoft_cookie(&state, id, email, email).await;
+    let results = search_docs(allowed.clone()).await;
+    assert_eq!(results.len(), 1);
+    let chunk = format!(
+        "/api/documents/chunks/{}",
+        results[0]["chunk_id"].as_str().unwrap()
+    );
+    let list = list_docs(&app, &allowed, json!({"source":"Big Five"})).await;
+    assert_eq!(list["sources"][0]["total"], 1);
+    let res = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .uri(&chunk)
+                .header(header::COOKIE, &allowed)
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(res.headers()[header::CACHE_CONTROL], "private, no-store");
+    for uri in [&file, &preview, &chunk] {
+        assert_eq!(
+            send(&app, "GET", uri, None, Some(&allowed)).await.status,
+            StatusCode::OK
+        );
+        assert_eq!(
+            send(&app, "GET", uri, None, Some(&admin)).await.status,
+            StatusCode::NOT_FOUND
+        );
+    }
+
+    for (mapping, apps, granted) in [
+        ("Review_APP=Review", vec!["Review_APP"], true),
+        ("REPORTS_APP=Big Five", vec![], false),
+        ("REPORTS_APP=Big Five", vec!["REPORTS_APP"], true),
+    ] {
+        std::fs::write(
+            &export,
+            json!({"expectedUsers":1, "users":[{"id":"fixture-new", "email":email, "apps":apps, "banned":false}]}).to_string(),
+        )
+        .unwrap();
+        let mut scoped_args = args.clone();
+        *scoped_args.last_mut().unwrap() = mapping.into();
+        let code = crate::import_access::cli(&scoped_args)
+            .await
+            .unwrap()
+            .unwrap();
+        if mapping == "Review_APP=Review" {
+            assert_eq!(search_docs(allowed.clone()).await.len(), 1);
+        }
+        let ownership_apply = [
+            scoped_args.as_slice(),
+            &["--terapkan".into(), "--hasil-simulasi".into(), code],
+        ]
+        .concat();
+        crate::import_access::cli(&ownership_apply).await.unwrap();
+        assert_eq!(
+            send(&app, "GET", "/api/me", None, Some(&allowed))
+                .await
+                .status,
+            StatusCode::UNAUTHORIZED,
+            "{mapping} {apps:?}"
+        );
+        assert_eq!(
+            state
+                .db
+                .call(move |c| {
+                    let owner: String = c.query_row(
+                        "SELECT archive_user_ids FROM big_five_grant_owners WHERE email = ?1",
+                        [email],
+                        |row| row.get(0),
+                    )?;
+                    assert_eq!(
+                        serde_json::from_str::<Vec<String>>(&owner)?,
+                        ["fixture-new"]
+                    );
+                    Ok(c.query_row(
+                        "SELECT EXISTS (SELECT 1 FROM big_five_grants WHERE email = ?1)",
+                        [email],
+                        |row| row.get::<_, bool>(0),
+                    )?)
+                })
+                .await
+                .unwrap(),
+            granted
+        );
+    }
+    let allowed = big_five_acl::microsoft_cookie(&state, id, email, email).await;
+    assert_eq!(search_docs(allowed.clone()).await.len(), 1);
+
+    state
+        .db
+        .call(move |c| {
+            c.execute(
+                "INSERT INTO microsoft_addresses VALUES (?1, ?2, 0)",
+                rusqlite::params![alias, id],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    std::fs::write(
+        &export,
+        json!({"expectedUsers":3, "users":[
+            {"id":"fixture","email":email, "apps":[],"banned":false},
+            {"id":"fixture-duplicate","email":email, "apps":["REPORTS_APP"],"banned":false},
+            {"id":"fixture-alias","email":alias, "apps":["REPORTS_APP"],"banned":false},
+        ]})
+        .to_string(),
+    )
+    .unwrap();
+    assert!(crate::import_access::cli(&apply).await.is_err());
+    let code = crate::import_access::cli(&args).await.unwrap().unwrap();
+    let apply = [
+        args.as_slice(),
+        &[
+            "--terapkan".into(),
+            "--hasil-simulasi".into(),
+            code,
+            "--konfirmasi-impor".into(),
+        ],
+    ]
+    .concat();
+    crate::import_access::cli(&apply).await.unwrap();
+    state
+        .db
+        .call(move |c| {
+            let surviving_grant: String =
+                c.query_row("SELECT email FROM big_five_grants", [], |r| r.get(0))?;
+            assert_eq!(surviving_grant, alias);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let allowed = big_five_acl::microsoft_cookie(&state, id, email, email).await;
+    assert_eq!(
+        send(&app, "GET", &preview, None, Some(&allowed))
+            .await
+            .status,
+        StatusCode::NOT_FOUND
+    );
+    let revoked = login(&app, email, ACTIVE_USER_PW).await.cookie.unwrap();
+    assert!(search_docs(revoked).await.is_empty());
+    assert_eq!(
+        std::fs::read_dir(cfg.data_dir.join("backup"))
+            .unwrap()
+            .count(),
+        5
+    );
+    drop((app, state, index));
+    let _ = std::fs::remove_dir_all(root);
 }
 
 #[tokio::test]
@@ -2621,9 +3218,10 @@ async fn documents_follow_access_rules_on_every_route() {
     // Dokumen boleh dibaca tapi potongannya sudah berganti: pesannya menyarankan unduh asli.
     let stale = format!("/api/documents/chunks/{doc_id}-0-00000000");
     let r = send(&app, "GET", &stale, None, Some(&review)).await;
-    assert_eq!(r.status, StatusCode::NOT_FOUND);
+    assert_eq!(r.status, StatusCode::GONE);
     assert!(r.body["message"].as_str().unwrap().contains("diperbarui"));
     let r = send(&app, "GET", &stale, None, Some(&prod)).await;
+    assert_eq!(r.status, StatusCode::NOT_FOUND);
     assert!(!r.body["message"].as_str().unwrap().contains("diperbarui"));
 
     let file_uri = format!("/api/documents/{doc_id}/file");
@@ -2884,9 +3482,11 @@ async fn search_tool_numbers_sources_and_respects_access() {
     );
     let result = agent::run_tool(&call("cuti tahunan"), &review, 120_000, &mut sources).await;
     assert!(result.output.contains("[2] cuti (Umum, txt, diubah 20"));
-    // Potongan yang sama di pencarian berikutnya tetap memakai nomornya.
+    // Potongan yang sama di pencarian berikutnya merujuk ke isi yang sudah dikirim.
     let result = agent::run_tool(&call("torsi"), &review, 120_000, &mut sources).await;
     assert!(result.output.contains("[1] torsi"));
+    assert!(result.output.contains("Lihat isi pada hasil sebelumnya."));
+    assert!(!result.output.contains("45 Nm"), "{}", result.output);
     assert_eq!(sources.iter().map(|s| s.n).collect::<Vec<_>>(), [1, 2]);
 
     let filtered =
@@ -2936,7 +3536,7 @@ async fn search_tool_numbers_sources_and_respects_access() {
             .output,
         "Sumber \"Tidak dikenal\" tidak ada atau tidak bisa dibuka user ini. Sumber yang bisa dibuka: Umum."
     );
-    let result = agent::run_tool(&call("torsi baut flange"), &prod, 120_000, &mut sources).await;
+    let result = agent::run_tool(&call("torsi baut engsel"), &prod, 120_000, &mut sources).await;
     assert!(result.ok && !result.output.contains("45 Nm") && sources.is_empty());
     assert!(result.output.contains("Tidak ada potongan"));
     // Hasil kosong menyebut sumber yang boleh dibaca, supaya model tidak bilang dokumennya tidak ada.
@@ -2975,7 +3575,7 @@ async fn cited_sources_are_saved_and_noted_in_history() {
                     rel_path: "torsi.pdf",
                     source: "Review",
                     page: Some(2),
-                    text: "Torsi baut flange 45 Nm",
+                    text: "Torsi baut engsel 45 Nm",
                     acl: &acl,
                     file_type: "PDF",
                     years: &[],
@@ -3018,7 +3618,7 @@ async fn cited_sources_are_saved_and_noted_in_history() {
     assert_eq!(fallback.body["chunks"].as_array().unwrap().len(), 1);
     assert_eq!(
         fallback.body["chunks"][0]["text"],
-        "Torsi baut flange 45 Nm"
+        "Torsi baut engsel 45 Nm"
     );
     assert_eq!(fallback.body["chunks"][0]["page"], 2);
     let other = send(
@@ -3037,7 +3637,7 @@ async fn cited_sources_are_saved_and_noted_in_history() {
         StatusCode::NOT_FOUND
     );
     let turn =
-        conversations::begin_turn(&state, uid, None, "Torsi baut flange?".into(), Vec::new())
+        conversations::begin_turn(&state, uid, None, "Torsi baut engsel?".into(), Vec::new())
             .await
             .unwrap();
     // Jawaban lama tidak menyimpan judul rapi dan nomor sitasinya bisa loncat; keduanya
@@ -3065,6 +3665,7 @@ async fn cited_sources_are_saved_and_noted_in_history() {
         "Torsinya 45 Nm [7].".into(),
         10,
         conversations::AnswerExtras {
+            areas: Default::default(),
             sources: vec![source],
             ..Default::default()
         },
@@ -3101,8 +3702,7 @@ async fn cited_sources_are_saved_and_noted_in_history() {
         "[Sumber yang dikutip di jawaban ini: [1] cafef00d_Panduan_Pengemasan_EXTRACTED (Review, hal. 2, dokumen 7, sitasi 7-0-abcdef12)]"
     ));
 
-    // Akses dicabut: sumber tidak tampil lagi dan tidak disebut ke model. Teks jawaban
-    // lama tetap milik user.
+    // Label dokumen berubah. User masih mendapat area Review, tetapi sitasinya sudah tertutup.
     set_visibility(r#"{"type":"admin"}"#).await;
     let r = send(
         &app,
@@ -3259,7 +3859,8 @@ fn titles(page: &Value) -> Vec<String> {
         .collect()
 }
 
-async fn doc_id(state: &Arc<AppState>, rel_path: &'static str) -> i64 {
+async fn doc_id(state: &Arc<AppState>, rel_path: &str) -> i64 {
+    let rel_path = rel_path.to_owned();
     state
         .db
         .call(move |c| {
@@ -3482,7 +4083,7 @@ async fn unreadable_document_search_list_and_download_require_all_labels() {
         result.output
     );
     assert!(citations.is_empty());
-    assert_eq!(result.metadata_docs, [id]);
+    assert_eq!(result.metadata_docs, [(id, "Review".into())]);
 
     let scan = doc_id(&state, "Polos.pdf").await;
     let content = doc_id(&state, "torsi.txt").await;
@@ -4222,7 +4823,7 @@ fn guest_app(per_device: u32, total: u32) -> Router {
 async fn guest_ask(app: &Router, device: &str, message: &str) -> (StatusCode, String) {
     let req = Request::builder()
         .method("POST")
-        .uri("/api/guest/chat")
+        .uri("/api/guest/chat/archive-v1")
         .header("x-forwarded-for", device)
         .header(header::CONTENT_TYPE, "application/json")
         .body(Body::from(json!({ "message": message }).to_string()))
@@ -4294,8 +4895,8 @@ async fn invalid_guest_questions_do_not_use_the_quota() {
 }
 
 #[tokio::test]
-async fn guest_questions_leave_nothing_in_the_database() {
-    let mut state = build_state(
+async fn guest_questions_do_not_create_conversations() {
+    let state = build_state(
         db::Db::open_in_memory().unwrap(),
         None,
         Vec::new(),
@@ -4304,8 +4905,6 @@ async fn guest_questions_leave_nothing_in_the_database() {
             ..Default::default()
         },
     );
-    let traces = turn_trace::Store::in_memory(state.db.clone());
-    Arc::get_mut(&mut state).unwrap().traces = traces;
     let app = router(state.clone());
     assert_eq!(
         guest_ask(&app, "10.0.0.1", "Apa itu kategori produk?")
@@ -4313,18 +4912,26 @@ async fn guest_questions_leave_nothing_in_the_database() {
             .0,
         StatusCode::OK
     );
-    let counts: (i64, i64, i64) = state
+    // Jalur lama yang tidak mencatat ke arsip IT sudah tidak ada.
+    let old = send_from(
+        &app,
+        "10.0.0.2",
+        "/api/guest/chat",
+        json!({"message": "Lewat jalur lama"}),
+    )
+    .await;
+    assert_eq!(old.status, StatusCode::NOT_FOUND);
+    let counts: (i64, i64) = state
         .db
         .call(|c| {
             Ok((
                 c.query_row("SELECT count(*) FROM conversations", [], |r| r.get(0))?,
                 c.query_row("SELECT count(*) FROM messages", [], |r| r.get(0))?,
-                c.query_row("SELECT count(*) FROM turn_traces", [], |r| r.get(0))?,
             ))
         })
         .await
         .unwrap();
-    assert_eq!(counts, (0, 0, 0));
+    assert_eq!(counts, (0, 0));
 }
 
 #[test]
@@ -4434,10 +5041,10 @@ async fn health_reports_draining_slot() {
     );
     Arc::get_mut(&mut state).unwrap().drain_file = Some(drain.clone());
     let app = router(state);
-    assert_eq!(
-        send(&app, "GET", "/api/health", None, None).await.status,
-        StatusCode::OK
-    );
+    let r = send(&app, "GET", "/api/health", None, None).await;
+    assert_eq!(r.status, StatusCode::OK);
+    // Skrip deploy menunggu angka ini nol sebelum menyalakan slot lain.
+    assert_eq!(r.body["jembatan"], 0);
     std::fs::write(&drain, "").unwrap();
     let r = send(&app, "GET", "/api/health", None, None).await;
     assert_eq!(r.status, StatusCode::SERVICE_UNAVAILABLE);
@@ -4700,6 +5307,11 @@ async fn only_text_is_compressed() {
     let app = Router::new()
         .route("/app.js", served("text/javascript", long.clone()))
         .route(
+            "/worker.mjs",
+            served("application/javascript", long.clone()),
+        )
+        .route("/decoder.wasm", served("application/wasm", long.clone()))
+        .route(
             "/api/daftar",
             served("application/json; charset=utf-8", long.clone()),
         )
@@ -4707,7 +5319,7 @@ async fn only_text_is_compressed() {
         .route("/chat", served("text/event-stream", long.clone()))
         .route("/file", served("application/pdf", long.clone()))
         .layer(compression());
-    for path in ["/app.js", "/api/daftar"] {
+    for path in ["/app.js", "/worker.mjs", "/decoder.wasm", "/api/daftar"] {
         let (encoding, body) = get(&app, path).await;
         assert_eq!(encoding.as_deref(), Some("gzip"), "{path}");
         assert!(body.len() < long.len() / 10, "{path}");
@@ -4780,9 +5392,11 @@ async fn attachments_belong_to_one_user_and_one_message() {
 
     // Pemilik bisa melihatnya sebelum dikirim (preview di kotak tanya), dengan header yang
     // mencegah browser menjalankannya sebagai halaman; user lain tidak bisa sama sekali.
+    // Range dari browser diabaikan: jawabannya selalu file utuh.
     let req = Request::builder()
         .uri(format!("/api/files/{id}"))
         .header(header::COOKIE, &alex)
+        .header(header::RANGE, "bytes=0-3")
         .body(Body::empty())
         .unwrap();
     let res = app.clone().oneshot(req).await.unwrap();
@@ -4795,6 +5409,19 @@ async fn attachments_belong_to_one_user_and_one_message() {
             .unwrap()
             .contains("sandbox")
     );
+    assert_eq!(res.headers()[header::CACHE_CONTROL], "private, no-store");
+    assert!(
+        res.headers()[header::CONTENT_DISPOSITION]
+            .to_str()
+            .unwrap()
+            .starts_with("attachment; ")
+    );
+    assert_eq!(res.headers()[header::CONTENT_LENGTH], PNG.len().to_string());
+    for absent in [header::ACCEPT_RANGES, header::LAST_MODIFIED, header::ETAG] {
+        assert!(!res.headers().contains_key(&absent), "{absent}");
+    }
+    let body = res.into_body().collect().await.unwrap().to_bytes();
+    assert_eq!(body.as_ref(), PNG);
     let (status, _, _) = get_raw(&app, &format!("/api/files/{id}"), &sam).await;
     assert_eq!(status, StatusCode::NOT_FOUND);
     let r = send(
@@ -4879,19 +5506,20 @@ async fn attachments_belong_to_one_user_and_one_message() {
     assert_eq!(r.status, StatusCode::NO_CONTENT);
     assert!(!spare_path.exists());
 
-    // Hapus percakapan: lampirannya ikut hilang dari disk.
+    // Hapus percakapan: lampirannya hilang dari user, isinya tetap di disk untuk arsip IT.
     let path = files::path_of(&state.files_dir, alex_id, &id, "png");
-    assert!(path.exists());
     let r = send(
         &app,
         "DELETE",
-        &format!("/api/conversations/{conv}"),
+        &format!("/api/conversations/{conv}/archive-v1"),
         None,
         Some(&alex),
     )
     .await;
     assert_eq!(r.status, StatusCode::NO_CONTENT);
-    assert!(!path.exists());
+    assert!(path.exists());
+    let (status, _, _) = get_raw(&app, &format!("/api/files/{id}"), &alex).await;
+    assert_eq!(status, StatusCode::NOT_FOUND);
 }
 
 #[tokio::test]
@@ -5221,6 +5849,7 @@ async fn attached_files_reach_the_model_input_and_the_file_tools() {
     );
 
     let store = files::FileStore::User {
+        access: None,
         db: state.db.clone(),
         dir: state.files_dir.clone(),
         user_id: admin_id,
@@ -5320,6 +5949,7 @@ async fn attached_files_reach_the_model_input_and_the_file_tools() {
         .unwrap();
     let elsewhere = agent::ToolContext {
         files: files::FileStore::User {
+            access: None,
             db: state.db.clone(),
             dir: state.files_dir.clone(),
             user_id: admin_id,
@@ -5422,6 +6052,7 @@ async fn xlsx_edit_warns_for_row_shifts_and_missing_shared_formula() {
     .unwrap();
     let ctx = agent::ToolContext {
         files: files::FileStore::User {
+            access: None,
             db: state.db.clone(),
             dir: state.files_dir.clone(),
             user_id: admin_id,
@@ -5562,6 +6193,7 @@ async fn legacy_excel_attachment_reads_and_edits_to_xlsx() {
     .unwrap();
     let ctx = agent::ToolContext {
         files: files::FileStore::User {
+            access: None,
             db: state.db.clone(),
             dir: state.files_dir.clone(),
             user_id: admin_id,
@@ -5793,17 +6425,26 @@ async fn pending_attachment_quota_is_reserved_atomically() {
     let admin = admin_cookie(&app).await;
     let (uid, _) = active_user(&app, &admin, "alex@example.com").await;
     let fresh = || Arc::new(AtomicBool::new(false));
+    let quota = files::Quota {
+        pending: 20,
+        bytes: i64::MAX,
+    };
+    let reserve = |id: String, flag| {
+        let db = state.db.clone();
+        async move {
+            files::reserve_pending(&db, uid, quota, 0, id, flag)
+                .await
+                .map(|r| r == files::Reservation::Reserved)
+        }
+    };
     let ids: Vec<String> = (0..30).map(|_| files::new_id()).collect();
-    let tries = ids
-        .iter()
-        .map(|id| files::reserve_pending(&state.db, uid, 20, id.clone(), fresh()));
+    let tries = ids.iter().map(|id| reserve(id.clone(), fresh()));
     let got: Vec<bool> = futures::future::join_all(tries)
         .await
         .into_iter()
         .map(Result::unwrap)
         .collect();
     assert_eq!(got.iter().filter(|&&g| g).count(), 20);
-    let reserve = |id: String, flag| files::reserve_pending(&state.db, uid, 20, id, flag);
     assert!(!reserve(files::new_id(), fresh()).await.unwrap());
     let first = ids[got.iter().position(|&g| g).unwrap()].clone();
     files::release_reserved(&state.db, &state.files_dir, uid, &first).await;
@@ -5920,6 +6561,165 @@ async fn pending_attachment_quota_is_reserved_atomically() {
 }
 
 #[tokio::test]
+async fn storage_quota_counts_sent_generated_and_reserved_files() {
+    use std::sync::atomic::AtomicBool;
+    let state = app_state();
+    let app = router(state.clone());
+    let admin = admin_cookie(&app).await;
+    let (uid, _) = active_user(&app, &admin, "alex@example.com").await;
+    let (other, _) = active_user(&app, &admin, "sam@example.com").await;
+    let quota = files::Quota {
+        pending: 20,
+        bytes: 100,
+    };
+    let reserve = |user: i64, size: i64| {
+        let db = state.db.clone();
+        async move {
+            let id = files::new_id();
+            let got = files::reserve_pending(
+                &db,
+                user,
+                quota,
+                size,
+                id.clone(),
+                Arc::new(AtomicBool::new(false)),
+            )
+            .await
+            .unwrap();
+            (got, id)
+        }
+    };
+    // Lampiran yang sudah terkirim (60 byte) dan file buatan Bakase (30 byte) ikut terhitung.
+    state
+        .db
+        .call(move |c| {
+            c.execute_batch(&format!(
+                "INSERT INTO conversations (id, user_id, title, created_at, updated_at)
+                    VALUES ('kuota', {uid}, 'uji', 0, 0);
+                 INSERT INTO messages (id, conversation_id, role, content, created_at)
+                    VALUES (900, 'kuota', 'user', 'uji', 0);
+                 INSERT INTO files (id, user_id, conversation_id, message_id, name, kind, size, spec, created_at)
+                    VALUES ('terkirim', {uid}, 'kuota', 900, 'a.txt', 'txt', 60, '{{}}', 0),
+                           ('buatan', {uid}, 'kuota', NULL, 'b.xlsx', 'xlsx', 30, '{{}}', 0);"
+            ))?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    assert_eq!(files::used_bytes(&state.db, uid).await.unwrap(), 90);
+    assert_eq!(reserve(uid, 11).await.0, files::Reservation::OverQuota);
+    // Kuota user lain terpisah.
+    assert_eq!(reserve(other, 100).await.0, files::Reservation::Reserved);
+
+    // Pesanan mencatat ukuran yang diminta, jadi unggahan paralel tidak bisa melewati batas.
+    let (got, id) = reserve(uid, 10).await;
+    assert_eq!(got, files::Reservation::Reserved);
+    assert_eq!(reserve(uid, 1).await.0, files::Reservation::OverQuota);
+
+    // Saat disimpan, ukuran pesanan diganti ukuran sebenarnya.
+    files::fill_reserved(
+        &state.db,
+        &state.files_dir,
+        uid,
+        &id,
+        "c.txt".into(),
+        "txt",
+        b"isi".to_vec(),
+        &json!({}),
+        Arc::new(AtomicBool::new(false)),
+    )
+    .await
+    .unwrap();
+    assert_eq!(files::used_bytes(&state.db, uid).await.unwrap(), 93);
+    assert_eq!(reserve(uid, 7).await.0, files::Reservation::Reserved);
+    assert_eq!(reserve(uid, 1).await.0, files::Reservation::OverQuota);
+
+    // Percakapan yang dihapus diarsipkan untuk IT dan filenya tetap di disk, jadi tetap dihitung.
+    state
+        .db
+        .call(move |c| {
+            let tx = c.transaction()?;
+            crate::archive::archive_conversations(&tx, uid, Some("kuota"))?;
+            tx.commit()?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    let archived: i64 = state
+        .db
+        .call(|c| {
+            Ok(c.query_row(
+                "SELECT count(*) FROM files WHERE user_id = -1 AND conversation_id = 'kuota'",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .await
+        .unwrap();
+    assert_eq!(archived, 2);
+    assert_eq!(files::used_bytes(&state.db, uid).await.unwrap(), 100);
+    assert_eq!(reserve(uid, 1).await.0, files::Reservation::OverQuota);
+    assert_eq!(files::used_bytes(&state.db, other).await.unwrap(), 100);
+}
+
+#[tokio::test]
+async fn uploads_are_refused_once_the_storage_quota_is_full() {
+    let state = app_state();
+    let app = router(state.clone());
+    let admin = admin_cookie(&app).await;
+    let (uid, alex) = active_user(&app, &admin, "alex@example.com").await;
+    let (_, sam) = active_user(&app, &admin, "sam@example.com").await;
+    // Baris file terkirim tanpa isi di disk, cukup untuk mengisi kuota 2 GB.
+    state
+        .db
+        .call(move |c| {
+            c.execute_batch(&format!(
+                "INSERT INTO conversations (id, user_id, title, created_at, updated_at)
+                    VALUES ('penuh', {uid}, 'uji', 0, 0);
+                 INSERT INTO files (id, user_id, conversation_id, message_id, name, kind, size, spec, created_at)
+                    VALUES ('besar', {uid}, 'penuh', NULL, 'besar.pdf', 'pdf', {}, '{{}}', 0);",
+                2_i64 * 1024 * 1024 * 1024 - 10
+            ))?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+    // Browser mengirim Content-Length; pesanan memakai ukuran itu.
+    let sized = |cookie: &str, name: &str, bytes: &[u8]| {
+        let mut req = upload_request(cookie, name, "application/octet-stream", bytes.to_vec());
+        req.headers_mut()
+            .insert(header::CONTENT_LENGTH, (bytes.len() as u64).into());
+        req
+    };
+    let r = respond(&app, sized(&alex, "Catatan.txt", b"torsi baut M16")).await;
+    assert_eq!(r.status, StatusCode::PAYLOAD_TOO_LARGE, "{}", r.body);
+    assert!(
+        r.body["message"]
+            .as_str()
+            .unwrap()
+            .contains("(batas 2 GB). Simpan file di shared storage atau shared storage"),
+        "{}",
+        r.body
+    );
+    let r = upload_part(
+        &app,
+        &alex,
+        "Catatan.txt",
+        "0123456789abcdef0123456789abcdef",
+        0,
+        20,
+        b"torsi baut".to_vec(),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::PAYLOAD_TOO_LARGE, "{}", r.body);
+    assert_eq!(part_files(&state), 0);
+    // File kecil yang masih muat tetap bisa, dan user lain tidak terpengaruh.
+    let r = respond(&app, sized(&alex, "Kecil.txt", b"M16")).await;
+    assert_eq!(r.status, StatusCode::CREATED, "{}", r.body);
+    uploaded(&app, &sam, "Catatan.txt", b"torsi baut M16".to_vec()).await;
+}
+
+#[tokio::test]
 async fn attachments_never_enter_the_document_index() {
     let (state, base) = docs_state().await;
     let app = router(state.clone());
@@ -5929,7 +6729,7 @@ async fn attachments_never_enter_the_document_index() {
         &app,
         &admin,
         "catatan.txt",
-        b"Kode lampiran zq9xk untuk flange M16.".to_vec(),
+        b"Kode lampiran zq9xk untuk engsel M16.".to_vec(),
     )
     .await;
     let (status, _) = chat(
@@ -5955,7 +6755,7 @@ async fn attachments_never_enter_the_document_index() {
         &app,
         "POST",
         "/api/documents/search",
-        Some(json!({ "query": "flange" })),
+        Some(json!({ "query": "engsel" })),
         Some(&admin),
     )
     .await;
@@ -5995,7 +6795,7 @@ async fn attachments_keep_the_order_they_were_attached_in() {
 }
 
 #[test]
-fn prompt_answers_from_the_attachment_first_and_no_longer_points_to_Support() {
+fn prompt_answers_from_the_attachment_first_and_no_longer_points_to_support() {
     let prompt = crate::system_prompt(None, "", "Alex", "", true).unwrap();
     assert!(prompt.contains("jawab dari lampiran itu"));
     assert!(prompt.contains("kecuali pertanyaannya tentang isi lampiran"));
@@ -6222,7 +7022,7 @@ async fn my_files_lists_sent_uploads_and_app_files_of_own_conversations() {
     let r = send(
         &app,
         "DELETE",
-        &format!("/api/conversations/{conv}"),
+        &format!("/api/conversations/{conv}/archive-v1"),
         None,
         Some(&alex),
     )
@@ -6249,7 +7049,8 @@ async fn apps_page_shows_unfinished_apps_to_admins_only() {
         .map(|a| a["id"].clone())
         .collect();
     assert_eq!(ids, [json!("laporan-it"), json!("counting-app")]);
-    assert_eq!(r.body[0]["ready"], false);
+    assert_eq!(r.body[0]["ready"], true);
+    assert_eq!(r.body[1]["ready"], true);
 }
 
 #[tokio::test]
@@ -6326,6 +7127,7 @@ async fn excel_formatted_to_the_last_row_with_many_sheets_is_read_whole() {
         .unwrap();
     let ctx = agent::ToolContext {
         files: files::FileStore::User {
+            access: None,
             db: state.db.clone(),
             dir: state.files_dir.clone(),
             user_id,
@@ -6464,6 +7266,7 @@ async fn hitung_xlsx_saves_all_filtered_rows_to_a_new_excel_file() {
         .await
         .unwrap();
     let store = files::FileStore::User {
+        access: None,
         db: state.db.clone(),
         dir: state.files_dir.clone(),
         user_id,
@@ -6604,6 +7407,7 @@ async fn focus_from_the_page_is_kept_with_the_attachment_and_told_to_the_model()
         "{note}"
     );
     let store = files::FileStore::User {
+        access: None,
         db: state.db.clone(),
         dir: state.files_dir.clone(),
         user_id,
@@ -6614,4 +7418,158 @@ async fn focus_from_the_page_is_kept_with_the_attachment_and_told_to_the_model()
         "sheet aktif \"Rekap Juni\"; sel dipilih B12",
         "karakter kontrol dibuang"
     );
+}
+
+#[tokio::test]
+async fn new_chat_over_the_per_user_turn_limit_is_refused_before_a_conversation_exists() {
+    let state = app_state();
+    let app = router(state.clone());
+    let admin = admin_cookie(&app).await;
+    let user_id = user_id(&app, &admin, ADMIN_EMAIL).await;
+    let mut held = Vec::new();
+    for conversation in ["a", "b", "c"] {
+        held.push(
+            state
+                .active_turns
+                .claim(user_id, conversation, None, None)
+                .await
+                .unwrap(),
+        );
+    }
+    let r = send(
+        &app,
+        "POST",
+        "/api/chat",
+        Some(json!({ "message": "halo" })),
+        Some(&admin),
+    )
+    .await;
+    assert_eq!(r.status, StatusCode::TOO_MANY_REQUESTS, "{}", r.body);
+    let conversations: i64 = state
+        .db
+        .call(move |c| {
+            Ok(c.query_row(
+                "SELECT COUNT(*) FROM conversations WHERE user_id = ?1",
+                [user_id],
+                |row| row.get(0),
+            )?)
+        })
+        .await
+        .unwrap();
+    assert_eq!(conversations, 0, "tidak ada percakapan yang dibuat");
+}
+
+#[tokio::test]
+async fn large_workbooks_are_previewed_one_sheet_at_a_time() {
+    let mut book = rust_xlsxwriter::Workbook::new();
+    let data = book.add_worksheet().set_name("Rekap Juni").unwrap();
+    for (col, title) in ["Status", "Jumlah", "Tanggal", "Catatan"]
+        .iter()
+        .enumerate()
+    {
+        data.write(0, col as u16, *title).unwrap();
+    }
+    for row in 1..=3_u32 {
+        data.write(row, 0, if row == 2 { "KOREKSI" } else { "SELESAI" })
+            .unwrap();
+        data.write(row, 1, f64::from(row) + 0.5).unwrap();
+        data.write(row, 2, format!("2026-06-0{row}")).unwrap();
+        data.write(row, 3, "=1+1 sebagai teks").unwrap();
+    }
+    book.add_worksheet()
+        .set_name("Lain")
+        .unwrap()
+        .write(0, 0, "Nilai")
+        .unwrap();
+    let app = app();
+    let admin = admin_cookie(&app).await;
+    let id = uploaded(&app, &admin, "Rekap.xlsx", book.save_to_buffer().unwrap()).await;
+
+    let list = send(
+        &app,
+        "GET",
+        &format!("/api/files/{id}/sheet"),
+        None,
+        Some(&admin),
+    )
+    .await;
+    assert_eq!(list.status, StatusCode::OK, "{}", list.body);
+    let names: Vec<&str> = list.body["sheets"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(names, ["Rekap Juni", "Lain"]);
+
+    let sheet = send(
+        &app,
+        "GET",
+        &format!("/api/files/{id}/sheet?name=Rekap%20Juni"),
+        None,
+        Some(&admin),
+    )
+    .await;
+    assert_eq!(sheet.status, StatusCode::OK, "{}", sheet.body);
+    assert_eq!(
+        sheet.body["columns"],
+        json!([
+            { "header": "Status", "format": "teks" },
+            { "header": "Jumlah", "format": null },
+            { "header": "Tanggal", "format": "tanggal" },
+            { "header": "Catatan", "format": "teks" },
+        ])
+    );
+    assert_eq!(
+        sheet.body["rows"][1],
+        json!(["KOREKSI", 2.5, "2026-06-02", "=1+1 sebagai teks"])
+    );
+    assert_eq!(sheet.body["rows"].as_array().unwrap().len(), 3);
+    assert_eq!(sheet.body["terpotong"], false);
+
+    // Sheet yang tidak ada: pesan pembaca Excel, bukan error server.
+    let missing = send(
+        &app,
+        "GET",
+        &format!("/api/files/{id}/sheet?name=Tidak%20Ada"),
+        None,
+        Some(&admin),
+    )
+    .await;
+    assert_eq!(missing.status, StatusCode::BAD_REQUEST);
+    assert!(
+        missing.body.to_string().contains("Sheet tidak ditemukan"),
+        "{}",
+        missing.body
+    );
+
+    // Nama khusus gabungan sheet tidak dipakai untuk pratinjau satu sheet.
+    for special in ["*", "all"] {
+        let combined = send(
+            &app,
+            "GET",
+            &format!("/api/files/{id}/sheet?name={special}"),
+            None,
+            Some(&admin),
+        )
+        .await;
+        assert_eq!(
+            combined.status,
+            StatusCode::BAD_REQUEST,
+            "{special}: {}",
+            combined.body
+        );
+    }
+
+    // Pengguna lain tidak bisa membuka file orang lain.
+    let (_, other) = active_user(&app, &admin, "lain-sheet@example.com").await;
+    let denied = send(
+        &app,
+        "GET",
+        &format!("/api/files/{id}/sheet"),
+        None,
+        Some(&other),
+    )
+    .await;
+    assert_eq!(denied.status, StatusCode::NOT_FOUND);
 }

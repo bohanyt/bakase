@@ -250,8 +250,8 @@ async fn archive_is_hidden_from_all_roles_and_old_feedback_shows_only_shared_cop
         .db
         .call(move |c| {
             c.execute(
-            "INSERT INTO conversation_compactions (conversation_id, through_message_id, content)
-             VALUES (?1, ?2, 'RINGKASAN PRIVAT')", params![for_summary, shared],
+            "INSERT INTO conversation_compactions (conversation_id, through_message_id, content, source_areas)
+             VALUES (?1, ?2, 'RINGKASAN PRIVAT', 'legacy')", params![for_summary, shared],
         )?;
             Ok(())
         })
@@ -458,7 +458,7 @@ async fn archive_is_hidden_from_all_roles_and_old_feedback_shows_only_shared_cop
                     .unwrap_err(),
                 c.execute("DELETE FROM users WHERE id=?1", [sys])
                     .unwrap_err(),
-                c.execute("INSERT INTO sessions VALUES ('uji',?1,0,1)", [sys])
+                c.execute("INSERT INTO sessions (token_hash,user_id,created_at,expires_at) VALUES ('uji',?1,0,1)", [sys])
                     .unwrap_err(),
             ] {
                 assert_eq!(

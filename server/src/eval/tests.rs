@@ -163,7 +163,7 @@ async fn distinct_ranking_stops_before_a_document_beyond_the_ceiling() {
 
 #[tokio::test]
 async fn prepares_and_evaluates_a_synthetic_index_without_a_key() {
-    const CONTENT: &str = "Torsi baut flange kelas 150 adalah 45 Nm untuk diameter M16.";
+    const CONTENT: &str = "Torsi baut engsel kelas 150 adalah 45 Nm untuk diameter M16.";
     let (state, base) = crate::tests::docs_state_files(
         0,
         &[
@@ -171,7 +171,7 @@ async fn prepares_and_evaluates_a_synthetic_index_without_a_key() {
             ("review/torsi.bin", b"format yang tidak dibaca".to_vec()),
             (
                 "review/torsi-panjang.txt",
-                "torsi baut flange\n".repeat(400).into_bytes(),
+                "torsi baut engsel\n".repeat(400).into_bytes(),
             ),
         ],
     )
@@ -209,7 +209,7 @@ visibility = { type = "umum" }
               "sha256": hex::encode(Sha256::digest(b"format yang tidak dibaca")) }
         ]),
         json!([
-            { "question": "torsi baut flange", "question_number": 1, "chat_id": "uji",
+            { "question": "torsi baut engsel", "question_number": 1, "chat_id": "uji",
               "question_message_id": "1", "ui_document_reference_cards": [
                 { "match_status": "matched_unique", "document_ids": ["asli", "nama", "hilang"] }
               ]
@@ -264,7 +264,7 @@ visibility = { type = "umum" }
         &db,
         &principal(),
         &state.sources,
-        "torsi baut flange".into(),
+        "torsi baut engsel".into(),
         20,
         2,
         false,
@@ -280,7 +280,7 @@ visibility = { type = "umum" }
             > 1
     );
     let ranked = Mode::Kata
-        .rank(index, &db, &state.sources, "torsi baut flange", 10, None)
+        .rank(index, &db, &state.sources, "torsi baut engsel", 10, None)
         .await
         .unwrap();
     assert_eq!(ranked.iter().collect::<HashSet<_>>().len(), ranked.len());
@@ -312,7 +312,7 @@ visibility = { type = "umum" }
                 "0123456789abcdef",
                 "ya",
                 "Review",
-                "torsi baut flange",
+                "torsi baut engsel",
                 "Review › salinan.txt\nReview › dipindah.txt",
             ],
         )

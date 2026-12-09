@@ -293,28 +293,66 @@ fn match_sources(
     Ok(matches)
 }
 
+/// Dokumen harapan yang isinya ada di index, dipetakan ke dokumen yang isinya dicari: dirinya
+/// sendiri, atau file asli kalau dokumen itu salinan (isinya hanya diindeks sekali).
 pub(super) async fn indexed_keys(
     db: &Db,
     index: &Arc<DocIndex>,
     keys: HashSet<DocumentKey>,
-) -> Result<HashSet<DocumentKey>> {
+) -> Result<HashMap<DocumentKey, DocumentKey>> {
+    use rusqlite::OptionalExtension;
     let index = index.clone();
     db.call(move |conn| {
-        let mut stmt = conn.prepare(&format!(
-            "SELECT id, status FROM {} WHERE source = ?1 AND rel_path = ?2 AND chunks > 0",
-            index.table()
+        let table = index.table();
+        // Tabel v3 (`documents`) tidak punya kolom salinan.
+        let copy_of = if table == crate::search::INDEX_TABLE {
+            "salinan_dari"
+        } else {
+            "NULL"
+        };
+        let mut by_key = conn.prepare(&format!(
+            "SELECT id, status, chunks, {copy_of} FROM {table} WHERE source = ?1 AND rel_path = ?2"
+        ))?;
+        let mut by_id = conn.prepare(&format!(
+            "SELECT id, status, chunks, source, rel_path FROM {table} WHERE id = ?1"
         ))?;
         let user = principal();
-        let mut indexed = HashSet::new();
+        let mut indexed = HashMap::new();
         for key in keys {
-            let mut rows = stmt.query([&key.0, &key.1])?;
-            if let Some(row) = rows.next()?
-                && has_content(&row.get::<_, String>(1)?)
+            let Some((id, state, chunks, original)) = by_key
+                .query_row([&key.0, &key.1], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, i64>(2)?,
+                        r.get::<_, Option<i64>>(3)?,
+                    ))
+                })
+                .optional()?
+            else {
+                continue;
+            };
+            let target = match original {
+                Some(original) if state == ingest::status::SALINAN => by_id
+                    .query_row([original], |r| {
+                        Ok((
+                            r.get::<_, i64>(0)?,
+                            r.get::<_, String>(1)?,
+                            r.get::<_, i64>(2)?,
+                            (r.get::<_, String>(3)?, r.get::<_, String>(4)?),
+                        ))
+                    })
+                    .optional()?,
+                _ => Some((id, state, chunks, key.clone())),
+            };
+            if let Some((id, state, chunks, target)) = target
+                && chunks > 0
+                && has_content(&state)
                 && index
-                    .document_chunks(row.get(0)?, &user, 0, 1)?
+                    .document_chunks(id, &user, 0, 1)?
                     .is_some_and(|(_, hits)| hits.iter().any(|(_, hit)| !hit.text.is_empty()))
             {
-                indexed.insert(key);
+                indexed.insert(key, target);
             }
         }
         Ok(indexed)
@@ -531,7 +569,7 @@ pub(super) async fn run(
         for sha in &c.references {
             if let Some(paths) = matches.paths.get(sha) {
                 count.matched += 1;
-                let indexed_paths = paths.iter().filter(|&key| indexed.contains(key));
+                let indexed_paths = paths.iter().filter(|&key| indexed.contains_key(key));
                 if indexed_paths.clone().next().is_some() {
                     count.indexed += 1;
                     c.expected.extend(indexed_paths.cloned());

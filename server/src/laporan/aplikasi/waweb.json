@@ -1,0 +1,78 @@
+{
+  "versi": 1,
+  "daftarChat": "#pane-side",
+  "kotakCariChat": "#side [data-testid='chat-list-search'] [contenteditable='true'], #side [contenteditable='true'][role='textbox'], #side input[type='search']",
+  "barisChat": "[role='row']",
+  "judulChat": "[data-testid='cell-frame-title'] [title]",
+  "klikChat": "[data-testid='cell-frame-container'], [data-testid='cell-frame-title']",
+  "jamChat": "[data-testid='chat-list-timestamp']",
+  "belumDibaca": "[data-testid='icon-unread-count']",
+  "judulPercakapan": "[data-testid='conversation-info-header-chat-title']",
+  "panelPesan": "[data-testid='conversation-panel-messages']",
+  "pesan": "[data-testid^='conv-msg-']",
+  "awalanIdPesan": "conv-msg-",
+  "kepalaPesan": "[data-pre-plain-text]",
+  "atributKepala": "data-pre-plain-text",
+  "teksPesan": "[data-testid='selectable-text'], .selectable-text",
+  "gambarPesan": "[data-testid='image-thumb'] img, [data-testid='media-url-provider'] img",
+  "metaPesan": "[data-testid='msg-meta']",
+  "pengirimPesan": "[data-testid='author']",
+  "kutipanPesan": "[data-testid='quoted-message']",
+  "wadahPesan": "[data-testid='msg-container']",
+  "pesanVirtual": "[data-virtualized='true']",
+  "pesanSistem": "[data-testid='system_message']",
+  "barisPesan": "[role='row']",
+  "dokumenPesan": "[data-testid='document-thumb']",
+  "polaIkonDokumen": "^document-([A-Za-z0-9]+)-icon$",
+  "labelJenisDokumen": "[data-testid='type']",
+  "namaFileDokumen": "span[dir='auto']",
+  "ikonUnduh": "download",
+  "tombolMenuPesan": "[data-icon='down-context'], [data-icon='ic-chevron-down-menu'], [data-icon='chevron-down'], [aria-label='Context menu'], [aria-label='Menu konteks']",
+  "itemMenu": "[role='menuitem'], li[data-animate-dropdown-item], [role='application'] li",
+  "teksMenuUnduh": [
+    "download",
+    "unduh"
+  ],
+  "dialogUnduh": "[role='dialog'], [role='alertdialog']",
+  "teksLanjutUnduh": ["continue", "lanjutkan"],
+  "tombolDialogUnduh": "button, [role='button']",
+  "teksPeringatanUnduh": [
+    "this file may be harmful",
+    "file ini mungkin berbahaya",
+    "file ini mungkin berisi konten berbahaya",
+    "file ini bisa berbahaya"
+  ],
+  "teksBatalUnduh": [
+    "cancel",
+    "batal"
+  ],
+  "jenisDokumen": [
+    "pdf",
+    "doc",
+    "docx",
+    "xls",
+    "xlsx",
+    "ppt",
+    "pptx",
+    "txt",
+    "csv",
+    "zip",
+    "htm",
+    "html"
+  ],
+  "maksDokumenChat": 10,
+  "teksTombolRiwayat": [
+    "older messages",
+    "pesan lama",
+    "pesan yang lebih lama"
+  ],
+  "teksAwalChat": [
+    "end-to-end",
+    "end‑to‑end",
+    "terenkripsi"
+  ],
+  "teksBacaSelengkapnya": [
+    "read more",
+    "baca selengkapnya"
+  ]
+}

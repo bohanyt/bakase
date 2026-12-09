@@ -26,7 +26,8 @@ export default defineConfig({
       fileName: () => "snapshot.js",
     },
     outDir: here("../extension/lib"),
-    emptyOutDir: true,
+    // Folder ini juga berisi pembaca dan penangkap WhatsApp Web yang ditulis langsung.
+    emptyOutDir: false,
     minify: false,
     rolldownOptions: {
       output: {

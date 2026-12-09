@@ -14,7 +14,9 @@ mod check;
 mod compaction;
 mod config;
 mod conversations;
+mod counting_app;
 mod db;
+mod disk;
 mod docdate;
 mod documents;
 mod docx;
@@ -30,6 +32,8 @@ mod hybrid;
 mod image_index;
 mod import_access;
 mod ingest;
+mod jembatan;
+mod laporan;
 mod llm;
 mod microsoft;
 mod page;
@@ -44,6 +48,8 @@ mod service;
 mod sheet;
 mod turn_trace;
 mod usage;
+#[cfg(windows)]
+mod vm;
 mod worker_job;
 
 use acl::AuthUser;
@@ -144,6 +150,9 @@ dan sql untuk melihat ikhtisar workbook. Jika data tersebar, pakai sheet '*' ata
 Jika hanya sebagian yang dihitung, sebutkan sheet relevan yang belum dihitung. \
 Sampaikan peringatan profil_kolom dari hasil hitung kepada user. Sebelum aritmetika, saring kolom ke tipe angka \
 agar teks, tanggal, logika, dan galat tidak mengubah hasil diam-diam. \
+Sebelum menyaring kolom teks dengan nilai yang belum terlihat di contoh baris, lihat dulu nilai yang ada \
+di kolom itu (misalnya SELECT G, COUNT(*) FROM data GROUP BY G). Kalau hasil hitung memuat nilai_kolom, \
+saringannya tidak menemukan baris: sebutkan nilai yang ada ke user dan tawarkan saringan yang cocok. \
 Saat mengubah lampiran, beri tahu user bahwa versi baru tidak membawa format asli (warna, lebar kolom, \
 gabungan sel, grafik), serta sampaikan peringatan rumus dan konversi .xls ke .xlsx dari hasil tool. \
 Isi dokumen dari pesan sebelumnya tidak dikirim ulang; baca lagi \
@@ -327,6 +336,8 @@ pub struct AppState {
     page_actions: page::Bridge,
     compactions: compaction::Attempts,
     active_turns: active_turn::ActiveTurns,
+    laporan_it: laporan::aplikasi::LaporanIt,
+    jembatan: Arc<jembatan::Jembatan>,
 }
 
 #[derive(Deserialize)]
@@ -357,18 +368,21 @@ const USAGE: &str = "Pemakaian:
   rag-hub-server [config.toml]                        jalankan server
   rag-hub-server create-admin <email> <nama> [config.toml]
                                                        buat admin, atau jadikan akun yang ada admin
-  rag-hub-server impor-akses <file.json> --peta APLIKASI=DEPARTEMEN [--peta ...] [--terapkan] [--cabut-yang-absen] [--konfirmasi-impor] [--config <file>]
+  rag-hub-server impor-akses <file.json> --peta APLIKASI=DEPARTEMEN [--peta ...] [--terapkan --hasil-simulasi KODE] [--cabut-yang-absen] [--konfirmasi-impor] [--config <file>]
                                                        hitung perubahan akses; --terapkan menyimpan hasil
   rag-hub-server arsipkan-akun <file.csv>|--semua-lokal [--terapkan] [--config <file>]
                                                        arsipkan riwayat dan hapus akun lokal yang dipilih
   rag-hub-server cek-vision [config.toml]               cek deployment Azure bisa membaca gambar dan memanggil tool
   rag-hub-server tanya [--joke] [--dokumen] <pesan>   kirim satu pesan dengan instruksi yang sama seperti chat;
                                                        --dokumen ikut mencari di index dokumen (akses admin)
-  rag-hub-server ingest [--ulang] [--vision] [config.toml]
+  rag-hub-server ingest [--ulang] [--vision] [--tanpa-makna] [config.toml]
+                                                       --tanpa-makna melewati embedding untuk run ini
   rag-hub-server label-scan [--coba] [--maks <halaman>] [config.toml]
+  rag-hub-server laporan-wa siapkan <folder export WA> <folder keluaran> [--dari YYYY-MM-DD] [--sampai YYYY-MM-DD] [--pemilik NAMA]
                                                        indeks dokumen di [[sources]]; --ulang membaca ulang semua file;
                                                        --vision mengirim gambar dan PDF scan ke model untuk dibaca
   rag-hub-server set-azure-key                        simpan API key Azure di Windows Credential Manager
+  rag-hub-server set-glpi-app-token                   simpan token aplikasi GLPI di Windows Credential Manager
   rag-hub-server set-microsoft-secret <file.env> [--config <file>]
                                                        simpan secret Entra di Windows Credential Manager
   rag-hub-server ganti-email <file.csv> [--terapkan] [--config <file>]
@@ -378,8 +392,13 @@ const USAGE: &str = "Pemakaian:
                                                        config juga bisa ditulis dengan --config <file>
   rag-hub-server embed --model <folder> [--batch N] [--threads N] [--gpu] [--ulang]
                         [--ort-dylib <file>] [config.toml]
-  rag-hub-server embed-gambar [--gpu] [--batch N] [--maks-file N] [config.toml]
-                                                       indeks gambar sumber yang sudah di-ingest
+  rag-hub-server embed-gambar [--gpu] [--batch N] [--maks-file N] [--ulang-gagal] [config.toml]
+                                                       indeks gambar sumber yang sudah di-ingest;
+                                                       --ulang-gagal mencoba lagi file yang gagal
+  rag-hub-server embed-gambar --periksa [--maks-file N] [config.toml]
+                                                       hitung keadaan indeks gambar per penyebab;
+                                                       hanya membaca, dan membaca ulang maks 50 file
+                                                       gagal atau belum diproses (0 = hitungan saja)
   rag-hub-server eval [--k N] [--mode kata|makna|gabungan] [--model <folder>]
                        [--ort-dylib <file>] [config.toml]
                                                        ukur pencarian dokumen; bawaan K=10, tanpa model
@@ -390,7 +409,15 @@ const USAGE: &str = "Pemakaian:
                                                        akun Windows saat ini (password diminta sekali)
   rag-hub-server service uninstall [--nama NAMA]      hentikan dan hapus service itu
   rag-hub-server backup-db <file-baru.sqlite> [config.toml]
-                                                       salin database dengan aman, juga saat server atau ingest jalan";
+                                                       salin database dengan aman, juga saat server atau ingest jalan
+  rag-hub-server versi-db <snapshot.sqlite> [--harus N]
+                                                       baca user_version SQLite tanpa mengubah snapshot
+  rag-hub-server slot setup|status|idle                siapkan config atau cek slot Windows
+  rag-hub-server slot siapkan A|B --dari <folder>      salin binary dan dist dari staging ke slot berhenti
+  rag-hub-server slot pindah A|B [--commit SHA]        pindah ke slot yang sudah siap (SHA untuk binary lama)
+  rag-hub-server slot aktifkan A|B [--commit SHA]      pilih slot aktif secara manual
+  rag-hub-server slot deploy --dari <folder>           pilih, siapkan, lalu pindah slot dalam satu perintah
+  rag-hub-server backup-harian [--pasang-task] [--hub <folder>] [--shared-storage <folder>] [--simpan-hari N]";
 
 /// Filter log bawaan server, di konsol maupun di file log service. async-openai mencatat
 /// isi respons mentah (SSE yang gagal dibaca, body error 5xx) sebelum error sampai ke kode
@@ -408,7 +435,7 @@ where
         tracing_subscriber::EnvFilter::try_from_default_env().unwrap_or_else(|_| default.into());
     // Logger transport dapat melihat body penukaran kode walau HTTP span kita hanya mencatat path.
     filter.and(filter_fn(|metadata| {
-        !["reqwest", "hyper", "hyper_util", "h2"]
+        !["reqwest", "hyper", "hyper_util", "h2", "async_openai"]
             .iter()
             .any(|prefix| {
                 metadata
@@ -440,6 +467,12 @@ fn main() -> anyhow::Result<()> {
 }
 
 async fn cli(args: Vec<String>) -> anyhow::Result<()> {
+    if let Some(command @ ("slot" | "backup-harian")) = args.first().map(String::as_str) {
+        #[cfg(windows)]
+        return vm::cli(command, &args[1..]).await;
+        #[cfg(not(windows))]
+        anyhow::bail!("`{command}` hanya tersedia di Windows");
+    }
     if args.first().map(String::as_str) == Some("embed-gambar") {
         std::panic::set_hook(Box::new(|_| {}));
         return image_index::cli(args.into_iter().skip(1).collect());
@@ -454,7 +487,7 @@ async fn cli(args: Vec<String>) -> anyhow::Result<()> {
         return eval::cli(command, &args[1..]).await;
     }
     if args.first().map(String::as_str) == Some("impor-akses") {
-        return import_access::cli(&args[1..]).await;
+        return import_access::cli(&args[1..]).await.map(|_| ());
     }
     if args.first().map(String::as_str) == Some("arsipkan-akun") {
         return archive_accounts::cli(&args[1..]).await;
@@ -464,6 +497,11 @@ async fn cli(args: Vec<String>) -> anyhow::Result<()> {
     }
     if args.first().map(String::as_str) == Some("set-microsoft-secret") {
         return secret::set_microsoft_secret(&args[1..]);
+    }
+    if args.first().map(String::as_str) == Some("laporan-wa") {
+        // Isi chat tidak boleh masuk log.
+        std::panic::set_hook(Box::new(|_| {}));
+        return laporan::cli(&args[1..]).await;
     }
     if args.first().map(String::as_str) == Some("label-scan") {
         std::panic::set_hook(Box::new(|_| {}));
@@ -528,7 +566,10 @@ async fn cli(args: Vec<String>) -> anyhow::Result<()> {
                 .map(String::as_str)
                 .take_while(|a| a.starts_with("--"))
                 .collect();
-            let mut cfg = config::Config::load(&config_path(args.get(1 + flags.len())))?;
+            let mut cfg = config::Config::load_for_ingest(
+                &config_path(args.get(1 + flags.len())),
+                flags.contains(&"--tanpa-makna"),
+            )?;
             let vision = if flags.contains(&"--vision") {
                 resolve_api_key(&mut cfg)?;
                 Some(Llm::new(&cfg.azure))
@@ -556,12 +597,28 @@ async fn cli(args: Vec<String>) -> anyhow::Result<()> {
             attachments::read_cli(args.get(1).map(String::as_str).unwrap_or("")).await
         }
         Some("set-azure-key") => set_azure_key(),
+        Some("set-glpi-app-token") if args.len() == 1 => set_glpi_app_token(),
         Some("backup-db") => {
             let Some(dest) = args.get(1) else {
                 anyhow::bail!("{USAGE}");
             };
             let cfg = config::Config::load(&config_path(args.get(2)))?;
             backup_db(&cfg.data_dir, std::path::Path::new(dest))
+        }
+        Some("versi-db") => {
+            let args: Vec<&str> = args[1..].iter().map(String::as_str).collect();
+            let (path, expected) = match args.as_slice() {
+                [path] => (path, None),
+                [path, "--harus", expected] => (path, Some(expected.parse::<i64>()?)),
+                _ => anyhow::bail!("{USAGE}"),
+            };
+            let version = snapshot_schema_version(std::path::Path::new(path))?;
+            println!("user_version={version}");
+            anyhow::ensure!(
+                expected.is_none_or(|expected| version == expected),
+                "user_version snapshot tidak sesuai"
+            );
+            Ok(())
         }
         Some("delete-azure-key") => {
             if secret::delete_azure_key()? {
@@ -672,6 +729,12 @@ async fn serve(
         .and(cfg.gambar.clone())
         .map(|model| image_index::Live::start(model, cfg.data_dir.clone()));
     let db = db::Db::open(&cfg.data_dir)?;
+    // Jembatan berhenti saat slot dikeringkan (`draining`) atau ditahan perintah deploy
+    // (`jembatan-kering` di folder yang sama).
+    let jembatan = Arc::new(jembatan::Jembatan::baru(cfg.drain_file.clone()));
+    let instansi_laporan = laporan::aplikasi::LaporanIt::instansi(&db).await?;
+    let token_laporan = secret::TokenGlpiWindows::baru(instansi_laporan, &cfg.data_dir)
+        .context("Folder data Laporan IT tidak bisa ditentukan.")?;
     let traces = turn_trace::Store::open(&cfg.data_dir);
     traces.recover().await;
     let (shutdown_chat, chat_shutdown) = tokio::sync::watch::channel(false);
@@ -704,6 +767,14 @@ async fn serve(
         page_actions: page::Bridge::default(),
         compactions: compaction::Attempts::default(),
         active_turns: active_turn::ActiveTurns::default(),
+        laporan_it: laporan::aplikasi::LaporanIt::new(
+            cfg.data_dir.join("laporan"),
+            cfg.glpi.clone(),
+            token_laporan,
+        )
+        .dengan_transkrip(cfg.transkrip.as_ref().map(laporan::aplikasi::Alat::dari))
+        .dengan_jembatan(cfg.glpi.lewat_browser.then(|| jembatan.clone())),
+        jembatan,
     });
     // File yatim dibersihkan saat start, lalu setiap enam jam, karena lampiran yang tidak
     // jadi dikirim bisa menumpuk selama server jalan berhari-hari.
@@ -720,6 +791,7 @@ async fn serve(
             cfg.pricing.fx_url.trim().to_string(),
         ));
     }
+    let laporan_it = state.clone();
     let app = router(state)
         .fallback_service(ServeDir::new(&cfg.web_dir))
         .layer(axum::middleware::from_fn_with_state(
@@ -736,26 +808,48 @@ async fn serve(
         .with_context(|| format!("tidak bisa membuka {}", cfg.bind))?;
     tracing::info!("rag-hub jalan di http://{}", cfg.bind);
     ready();
-    // Alamat soket dipakai untuk batas pertanyaan tamu per perangkat.
+    // Alamat soket dipakai untuk batas per perangkat: pertanyaan tamu, masuk, dan daftar.
     let app = app.into_make_service_with_connect_info::<std::net::SocketAddr>();
     // Saat diminta berhenti, koneksi baru langsung ditolak (reverse proxy beralih ke instans lain), dan
     // jawaban yang sedang mengalir ditunggu sampai `shutdown_grace_secs`.
     let grace = std::time::Duration::from_secs(cfg.shutdown_grace_secs);
     let server = axum::serve(listener, app).with_graceful_shutdown(stop_requested(stop.clone()));
+    let mut pekerja_transkrip = tokio::spawn(laporan::aplikasi::pekerja_transkrip(
+        laporan_it.clone(),
+        stop.clone(),
+    ));
+    let pekerja = tokio::spawn(laporan::aplikasi::pekerja(laporan_it, stop.clone()));
     let result = tokio::select! {
-        result = server => result,
+        result = async {
+            let result = server.await;
+            if result.is_ok() {
+                let _ = pekerja.await;
+                let _ = (&mut pekerja_transkrip).await;
+            }
+            result
+        } => result,
         () = async {
             stop_requested(stop).await;
             tokio::time::sleep(grace).await;
         } => {
             tracing::warn!(
-                "masih ada koneksi terbuka {} detik setelah diminta berhenti; server dihentikan",
+                "masih ada pekerjaan {} detik setelah diminta berhenti; server dihentikan",
                 grace.as_secs()
             );
             Ok(())
         },
     };
     let _ = shutdown_chat.send(true);
+    // Alat transkrip dimatikan begitu server diminta berhenti. Kalau tenggat habis lebih dulu,
+    // pekerjanya tetap ditunggu sebentar, supaya kunci antreannya tidak lepas bersama proses
+    // ini saat alat masih menulis ke folder pekerjaan.
+    if !pekerja_transkrip.is_finished()
+        && tokio::time::timeout(std::time::Duration::from_secs(60), &mut pekerja_transkrip)
+            .await
+            .is_err()
+    {
+        tracing::warn!("pekerja transkrip belum berhenti saat server dihentikan");
+    }
     if tokio::time::timeout(std::time::Duration::from_secs(4), traces.flush())
         .await
         .is_err()
@@ -784,8 +878,22 @@ fn backup_db(data_dir: &std::path::Path, dest: &std::path::Path) -> anyhow::Resu
         .context("path tujuan harus berupa teks yang valid")?;
     conn.execute("VACUUM INTO ?1", [dest_text])
         .context("gagal menyalin database")?;
+    let copy =
+        rusqlite::Connection::open_with_flags(dest, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    let result: String = copy.query_row("PRAGMA integrity_check", [], |row| row.get(0))?;
+    anyhow::ensure!(
+        result == "ok",
+        "integritas cadangan database gagal diperiksa"
+    );
     println!("Database disalin ke {}.", dest.display());
     Ok(())
+}
+
+fn snapshot_schema_version(path: &std::path::Path) -> anyhow::Result<i64> {
+    anyhow::ensure!(path.is_file(), "snapshot {} tidak ada", path.display());
+    let conn =
+        rusqlite::Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?;
+    Ok(conn.pragma_query_value(None, "user_version", |row| row.get(0))?)
 }
 
 /// ID extension Chromium: 32 huruf a sampai p.
@@ -814,8 +922,9 @@ fn page_csp(extension_ids: &[String]) -> axum::http::HeaderValue {
 /// Halaman utama selalu dicek ulang oleh browser, sedangkan file di `/assets/` (namanya
 /// berisi hash isi) boleh disimpan permanen. Tanpa ini browser bisa memakai index.html lama
 /// yang menunjuk ke file assets yang sudah terhapus setelah update, dan halamannya kosong.
-/// Hanya teks. SSE tidak boleh ditahan, dan file unduhan sudah padat serta memakai Range, yang
-/// dimatikan begitu isinya dikompres.
+/// Hanya teks, JavaScript, dan WebAssembly; mime_guess melabeli modul `.mjs` (worker pdf.js)
+/// `application/javascript`. SSE tidak boleh ditahan, dan file unduhan sudah padat serta
+/// memakai Range, yang dimatikan begitu isinya dikompres.
 fn compression() -> CompressionLayer<impl Predicate> {
     use axum::http::{Extensions, HeaderMap, StatusCode, Version, header};
     let text = |_: StatusCode, _: Version, headers: &HeaderMap, _: &Extensions| {
@@ -829,6 +938,8 @@ fn compression() -> CompressionLayer<impl Predicate> {
                     "text/html"
                         | "text/css"
                         | "text/javascript"
+                        | "application/javascript"
+                        | "application/wasm"
                         | "application/json"
                         | "image/svg+xml"
                 )
@@ -901,7 +1012,6 @@ fn router(state: Arc<AppState>) -> Router {
         .route("/api/auth/login", post(auth::login))
         .route("/api/auth/microsoft/start", post(microsoft::start))
         .route(microsoft::CALLBACK, get(microsoft::callback))
-        .route("/api/guest/chat", post(guest::chat))
         .route("/api/guest/chat/archive-v1", post(guest::archived_chat))
         .route("/api/auth/logout", post(auth::logout))
         .route("/api/me", get(auth::me))
@@ -924,12 +1034,13 @@ fn router(state: Arc<AppState>) -> Router {
         .route("/api/admin/usage", get(usage::admin_report))
         .route("/api/conversations", get(conversations::list))
         .route("/api/apps", get(apps::list))
+        .nest("/api/apps/counting-app", counting_app::router())
+        .nest("/api/laporan-it", laporan::aplikasi::router())
+        .nest("/api/jembatan", jembatan::router())
         .route("/api/conversations/search", post(conversations::search))
         .route(
             "/api/conversations/{id}",
-            get(conversations::get)
-                .post(conversations::rename)
-                .delete(conversations::delete),
+            get(conversations::get).post(conversations::rename),
         )
         .route(
             "/api/conversations/{id}/archive-v1",
@@ -938,6 +1049,7 @@ fn router(state: Arc<AppState>) -> Router {
         .route("/api/files", get(files::list))
         .route("/api/files/{id}", get(files::download))
         .route("/api/files/{id}/preview", get(files::preview))
+        .route("/api/files/{id}/sheet", get(files::sheet))
         .route("/api/attachments", post(attachments::upload))
         .route("/api/attachments/parts", post(attachments::upload_part))
         .route("/api/attachments/{id}", delete(attachments::discard))
@@ -948,7 +1060,8 @@ fn router(state: Arc<AppState>) -> Router {
             "/api/documents/{id}/chunks",
             get(documents::document_chunks),
         )
-        .route("/api/documents/{id}/file", get(documents::download));
+        .route("/api/documents/{id}/file", get(documents::download))
+        .route("/api/documents/{id}/sheet", get(documents::sheet));
     let routes = if state.images.is_some() {
         routes.route(
             "/api/documents/{id}/images/{key}/thumbnail",
@@ -1067,15 +1180,30 @@ async fn tanya(message: &str, joke: bool, docs: bool) -> anyhow::Result<()> {
 }
 
 /// Key diketik di terminal tanpa tampil; dari skrip, dibaca dari baris pertama stdin.
-fn set_azure_key() -> anyhow::Result<()> {
+fn baca_rahasia(prompt: &str) -> anyhow::Result<String> {
     use std::io::{BufRead, IsTerminal};
-    let key = if std::io::stdin().is_terminal() {
-        rpassword::prompt_password("API key Azure (tidak tampil saat diketik atau ditempel): ")?
+    if std::io::stdin().is_terminal() {
+        Ok(rpassword::prompt_password(prompt)?)
     } else {
         let mut line = String::new();
         std::io::stdin().lock().read_line(&mut line)?;
-        line
-    };
+        Ok(line)
+    }
+}
+
+fn set_glpi_app_token() -> anyhow::Result<()> {
+    let token = baca_rahasia("Token aplikasi GLPI (tidak tampil saat diketik atau ditempel): ")?;
+    let token = token.trim();
+    anyhow::ensure!(!token.is_empty(), "Token kosong.");
+    secret::save_glpi_app_token(token)?;
+    println!(
+        "Token aplikasi GLPI tersimpan di Windows Credential Manager sebagai rag-hub:glpi-app-token."
+    );
+    Ok(())
+}
+
+fn set_azure_key() -> anyhow::Result<()> {
+    let key = baca_rahasia("API key Azure (tidak tampil saat diketik atau ditempel): ")?;
     let key = key.trim();
     anyhow::ensure!(!key.is_empty(), "Key kosong, tidak ada yang disimpan.");
     secret::save_azure_key(key)?;
@@ -1140,6 +1268,7 @@ async fn health(State(state): State<Arc<AppState>>) -> axum::response::Response 
     let body = Json(serde_json::json!({
         "ok": !draining,
         "draining": draining,
+        "jembatan": state.jembatan.berjalan(),
         "version": env!("CARGO_PKG_VERSION"),
     }));
     if draining {
@@ -1278,22 +1407,39 @@ async fn chat(
     {
         return Ok(repeated(known, tx, rx));
     }
-    let active = match &req.conversation_id {
-        Some(id) => Some(
-            state
-                .active_turns
-                .claim(user.id, id, turn_id, req.previous_turn_id.as_deref())
-                .await?,
-        ),
-        None => None,
+    // ID percakapan baru dibuat dan dikunci sebagai giliran aktif sebelum percakapannya disimpan,
+    // supaya batas giliran per user berlaku sebelum ada percakapan atau permintaan ke model, dan
+    // tab lain yang membuka percakapan itu menunggu giliran yang sama.
+    let new_id = req.conversation_id.is_none().then(conversations::new_id);
+    let key = req.conversation_id.as_deref().or(new_id.as_deref());
+    let previous = req
+        .conversation_id
+        .as_ref()
+        .and(req.previous_turn_id.as_deref());
+    let claimed = state
+        .active_turns
+        .claim(user.id, key.unwrap_or_default(), turn_id, previous)
+        .await;
+    let active = match (claimed, turn_id) {
+        (Ok(active), _) => active,
+        // Kiriman ulang yang aslinya sudah tersimpan disambungkan ke giliran aslinya, walau batas
+        // giliran sedang penuh.
+        (Err(error), Some(turn_id)) => {
+            return match conversations::known_turn(&state, user.id, turn_id).await? {
+                Some(known) => Ok(repeated(known, tx, rx)),
+                None => Err(error),
+            };
+        }
+        (Err(error), None) => return Err(error),
     };
     let started = conversations::begin_keyed_turn(
         &state,
-        user.id,
+        user.clone(),
         req.conversation_id,
         message,
         attachment_ids,
         turn_id,
+        new_id,
     )
     .await;
     let mut turn = match (started, turn_id) {
@@ -1307,15 +1453,7 @@ async fn chat(
         }
         (Err(error), None) => return Err(error),
     };
-    let active = match active {
-        Some(active) => active,
-        None => {
-            state
-                .active_turns
-                .claim(user.id, &turn.id, turn_id, None)
-                .await?
-        }
-    };
+    turn.session = Some(session.clone());
     let page = req
         .page
         .filter(|request| request.in_conversation(&state.auth.extension_ids, &turn.history))
@@ -1338,6 +1476,12 @@ async fn chat(
             dir: state.files_dir.clone(),
             user_id: user.id,
             conversation_id: turn.id.clone(),
+            access: Some(files::FileAccess {
+                user: user.clone(),
+                sources: state.sources.clone(),
+                session: session.clone(),
+                areas: Arc::new(std::sync::Mutex::new(turn.areas.clone())),
+            }),
         },
         docs: state.docs.clone().map(|index| agent::DocAccess {
             semantic: state.semantic.clone(),
@@ -1355,6 +1499,11 @@ async fn chat(
         let mut trace = std::mem::take(&mut turn.trace);
         let shutdown = task_state.chat_shutdown.clone();
         let superseded = active.superseded();
+        if !turn.areas.is_empty() && ctx.files.recheck().await.is_err() {
+            trace.finish(Status::Stopped, Some("access_changed"), "", "");
+            let _ = tx.send(error_event(ACCESS_CHANGED_MESSAGE)).await;
+            return;
+        }
         let (history, mut usage) =
             compaction::prepare(&task_state, &turn, user_id, &tx, &mut trace).await;
         if *shutdown.borrow() || tx.is_closed() {
@@ -1448,6 +1597,7 @@ async fn chat(
                 steps: outcome.steps,
                 file_ids: outcome.files.iter().map(|f| f.id.clone()).collect(),
                 sources: outcome.sources,
+                areas: ctx.files.areas(),
                 partial,
             },
         )
@@ -1472,15 +1622,20 @@ type ChatStream = Sse<
     >,
 >;
 
-fn chat_stream(first: Event, mut rx: tokio::sync::mpsc::Receiver<Event>) -> ChatStream {
+fn chat_stream(first: Event, rx: tokio::sync::mpsc::Receiver<Event>) -> ChatStream {
     use futures::StreamExt;
-    let stream = async_stream::stream! {
-        yield Ok(first);
-        while let Some(event) = rx.recv().await {
-            yield Ok(event);
-        }
-    };
+    let stream = futures::stream::iter([Ok(first)]).chain(events(rx));
     Sse::new(stream.boxed()).keep_alive(KeepAlive::default())
+}
+
+/// Event SSE dari tugas yang menjawab, sampai semua pengirimnya selesai.
+fn events(
+    rx: tokio::sync::mpsc::Receiver<Event>,
+) -> impl futures::Stream<Item = Result<Event, Infallible>> {
+    futures::stream::unfold(rx, |mut rx| async move {
+        let event = rx.recv().await?;
+        Some((Ok(event), rx))
+    })
 }
 
 /// Browser mendapat ID percakapannya, lalu bisa memuat jawaban yang tersimpan.

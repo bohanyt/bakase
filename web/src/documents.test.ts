@@ -1,6 +1,22 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { sourcePreviewPage, sourcePreviewText, unsearchableSummary } from "./documents.ts";
+import { CHUNK_GONE, pdfCitationNote, showPdfAfterChunkError, sourcePreviewPage, sourcePreviewText, unsearchableSummary } from "./documents.ts";
+
+test("sitasi PDF yang potongannya hilang ditandai sebagai file terbaru", () => {
+  const gone = pdfCitationNote(CHUNK_GONE, "Potongan ini sudah tidak ada.");
+  assert.match(gone, /berasal dari file terbaru dan bisa berbeda dari bukti jawaban ini/);
+  // 404 berarti dokumennya tidak ada atau tidak boleh dibaca: pesan server dipakai apa adanya
+  // dan PDF asli tidak ditampilkan di bawahnya.
+  const missing = "Dokumen tidak ditemukan atau sudah tidak ada.";
+  assert.equal(pdfCitationNote(404, missing), missing);
+  assert.equal(showPdfAfterChunkError(404), false);
+  assert.equal(showPdfAfterChunkError(CHUNK_GONE), true);
+  assert.equal(showPdfAfterChunkError(500), true);
+  assert.equal(showPdfAfterChunkError(null), true);
+  assert.equal(pdfCitationNote(500, "Server menjawab 500."), "Server menjawab 500.");
+  // Galat jaringan dari browser berbahasa Inggris, jadi tidak ditampilkan.
+  assert.match(pdfCitationNote(null, "Failed to fetch"), /^Potongan yang dikutip belum bisa dimuat\. Periksa koneksi/);
+});
 
 test("sitasi memakai halaman hasil lookup terbaru, lalu nomor yang tersimpan", () => {
   assert.equal(sourcePreviewPage(8, 5), 5);

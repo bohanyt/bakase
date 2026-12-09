@@ -69,6 +69,19 @@ pub(crate) fn date(year: i32, month: u8, day: u8) -> Option<Date> {
     Date::from_calendar_date(year, Month::try_from(month).ok()?, day).ok()
 }
 
+/// Tanggal ISO `YYYY-MM-DD` yang ada di kalender, jadi `2026-02-31` dan `2026-99-99` ditolak.
+pub(crate) fn iso_date(text: &str) -> Option<Date> {
+    fn digits<T: std::str::FromStr>(part: &str, length: usize) -> Option<T> {
+        if part.len() != length || !part.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
+        }
+        part.parse().ok()
+    }
+    let (year, rest) = text.split_once('-')?;
+    let (month, day) = rest.split_once('-')?;
+    date(digits(year, 4)?, digits(month, 2)?, digits(day, 2)?)
+}
+
 fn month(name: &str) -> Option<u8> {
     Some(match name.get(..3)?.to_ascii_lowercase().as_str() {
         "jan" => 1,
@@ -272,6 +285,26 @@ mod tests {
 
     fn today() -> Date {
         d(TODAY.0, TODAY.1, TODAY.2)
+    }
+
+    #[test]
+    fn iso_dates_must_exist_in_the_calendar() {
+        assert_eq!(iso_date("2028-02-29"), Some(d(2028, 2, 29)));
+        assert_eq!(iso_date("2026-11-19"), Some(d(2026, 11, 19)));
+        for wrong in [
+            "2026-02-29",
+            "2026-02-31",
+            "2026-04-31",
+            "2026-99-99",
+            "2026-13-01",
+            "2026-00-10",
+            "2026-1-19",
+            "+202-01-01",
+            "2026-11-19 ",
+            "19-11-2026",
+        ] {
+            assert_eq!(iso_date(wrong), None, "{wrong}");
+        }
     }
 
     #[test]

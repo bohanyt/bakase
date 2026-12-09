@@ -1,5 +1,5 @@
 import type { ChatModelAdapter, ThreadMessage } from "@assistant-ui/react";
-import { ERROR_MODE, SESSION_CHECK_EVENT, UNAUTHORIZED_EVENT, realStatus, tabUserHeader } from "./api.ts";
+import { ERROR_MODE, SESSION_CHECK_EVENT, UNAUTHORIZED_EVENT, errorMessage, readSse, realStatus, tabUserHeader } from "./api.ts";
 import { getJoke } from "./joke.ts";
 import type { AnswerMeta, ConversationSummary, FileRef, SourceRef, Step } from "./messages.ts";
 import { readPageAction } from "./pageAction.ts";
@@ -110,22 +110,11 @@ export function createChatAdapter(hooks: ChatHooks) {
         throw new Error("Sesi berakhir. Silakan masuk lagi.");
       }
       if (status === 409) window.dispatchEvent(new Event(SESSION_CHECK_EVENT));
-      if (status < 200 || status >= 300 || !res.body) {
-        let message = `Server menjawab ${status}.`;
-        try {
-          const data = await res.json();
-          if (typeof data?.message === "string") message = data.message;
-        } catch {
-          /* jawaban bukan JSON */
-        }
-        throw new Error(message);
-      }
+      if (status < 200 || status >= 300 || !res.body) throw new Error(await errorMessage(res));
 
       if (page?.refresh) consumePageRefresh(page);
-      const reader = res.body.pipeThrough(new TextDecoderStream()).getReader();
       const pageAbort = new AbortController();
       const pageSignal = AbortSignal.any([abortSignal, pageAbort.signal]);
-      let buffer = "";
       let text = "";
       let finalText: string | undefined;
       let reasoning = "";
@@ -148,83 +137,66 @@ export function createChatAdapter(hooks: ChatHooks) {
       });
 
       try {
-        while (true) {
-          const { value, done } = await readChunk(reader).catch((err: unknown) => {
-            throw abortSignal.aborted ? err : new Error(CUT_OFF);
-          });
-          if (done) break;
-          buffer += value;
-
-          let sep: number;
-          while ((sep = buffer.indexOf("\n\n")) !== -1) {
-            const raw = buffer.slice(0, sep);
-            buffer = buffer.slice(sep + 2);
-            let event = "message";
-            let data = "";
-            for (const line of raw.split("\n")) {
-              if (line.startsWith("event:")) event = line.slice(6).trim();
-              else if (line.startsWith("data:")) data += line.slice(5).trim();
+        const events = readSse(res.body, (reader) => readChunk(reader).catch((err: unknown) => {
+          throw abortSignal.aborted ? err : new Error(CUT_OFF);
+        }));
+        for await (const { event, data: payload } of events) {
+          if (event === "conversation") {
+            hooks.onConversation(payload.id, payload.title);
+            if (questionId && typeof payload.question_id === "number") {
+              hooks.onQuestion(questionId, payload.question_id);
             }
-            if (!data) continue;
-            const payload = JSON.parse(data);
-
-            if (event === "conversation") {
-              hooks.onConversation(payload.id, payload.title);
-              if (questionId && typeof payload.question_id === "number") {
-                hooks.onQuestion(questionId, payload.question_id);
-              }
-              // Balasan untuk kiriman ulang tidak membawa ringkasan; yang tampil dibiarkan.
-              if ("summary" in payload) hooks.onSummary(payload.summary);
-              yield snapshot();
-            } else if (event === "compaction") {
-              compacting = payload.running === true;
-              if (!compacting) hooks.onSummary(payload.summary ?? null);
-              yield snapshot();
-            } else if (event === "delta") {
-              const delta = payload.text as string;
-              text += delta;
-              if (hasTextAfterTool === false && delta.trim()) hasTextAfterTool = true;
-              if (payload.sources?.length) sources = [...sources, ...payload.sources as SourceRef[]];
-              yield snapshot();
-            } else if (event === "reasoning") {
-              reasoning += payload.text as string;
-              yield snapshot();
-            } else if (event === "step") {
-              const step = payload as Step;
-              if (steps.some((s) => s.id === step.id)) {
-                steps = steps.map((s) => (s.id === step.id ? step : s));
-              } else {
-                hasTextAfterTool = false;
-                steps = [...steps, step];
-              }
-              yield snapshot();
-            } else if (event === "page_action" && page) {
-              const action = readPageAction(payload);
-              if (action) {
-                // Terus baca stream supaya putus koneksi segera membatalkan aksi yang menunggu.
-                void answerPageAction(page, action, pageSignal).catch(() => {});
-              }
-            } else if (event === "file") {
-              files = [...files, payload as FileRef];
-              yield snapshot();
-            } else if (event === "answer") {
-              // Urutan nomor baru dan daftar sumbernya harus tampil bersamaan.
-              finalText = payload.text as string;
-            } else if (event === "sources") {
-              text = finalText ?? text;
-              finalText = undefined;
-              sources = payload as SourceRef[];
-              yield snapshot();
-            } else if (event === "error") {
-              // Server masih bisa menyimpan jawaban sebagian dan mengirim ID lewat done.
-              streamError = new Error(payload.message as string);
-            } else if (event === "done") {
-              receivedDone = true;
-              text = finalText ?? text;
-              if (!streamError) durationMs = payload.duration_ms as number;
-              messageId = (payload.message_id as number | null) ?? undefined;
-              yield snapshot();
+            // Balasan untuk kiriman ulang tidak membawa ringkasan; yang tampil dibiarkan.
+            if ("summary" in payload) hooks.onSummary(payload.summary);
+            yield snapshot();
+          } else if (event === "compaction") {
+            compacting = payload.running === true;
+            if (!compacting) hooks.onSummary(payload.summary ?? null);
+            yield snapshot();
+          } else if (event === "delta") {
+            const delta = payload.text as string;
+            text += delta;
+            if (hasTextAfterTool === false && delta.trim()) hasTextAfterTool = true;
+            if (payload.sources?.length) sources = [...sources, ...payload.sources as SourceRef[]];
+            yield snapshot();
+          } else if (event === "reasoning") {
+            reasoning += payload.text as string;
+            yield snapshot();
+          } else if (event === "step") {
+            const step = payload as Step;
+            if (steps.some((s) => s.id === step.id)) {
+              steps = steps.map((s) => (s.id === step.id ? step : s));
+            } else {
+              hasTextAfterTool = false;
+              steps = [...steps, step];
             }
+            yield snapshot();
+          } else if (event === "page_action" && page) {
+            const action = readPageAction(payload);
+            if (action) {
+              // Terus baca stream supaya putus koneksi segera membatalkan aksi yang menunggu.
+              void answerPageAction(page, action, pageSignal).catch(() => {});
+            }
+          } else if (event === "file") {
+            files = [...files, payload as FileRef];
+            yield snapshot();
+          } else if (event === "answer") {
+            // Urutan nomor baru dan daftar sumbernya harus tampil bersamaan.
+            finalText = payload.text as string;
+          } else if (event === "sources") {
+            text = finalText ?? text;
+            finalText = undefined;
+            sources = payload as SourceRef[];
+            yield snapshot();
+          } else if (event === "error") {
+            // Server masih bisa menyimpan jawaban sebagian dan mengirim ID lewat done.
+            streamError = new Error(payload.message as string);
+          } else if (event === "done") {
+            receivedDone = true;
+            text = finalText ?? text;
+            if (!streamError) durationMs = payload.duration_ms as number;
+            messageId = (payload.message_id as number | null) ?? undefined;
+            yield snapshot();
           }
         }
         if (abortSignal.aborted) return;
@@ -237,7 +209,6 @@ export function createChatAdapter(hooks: ChatHooks) {
       } finally {
         if (abortSignal.aborted && page) releasePage(page);
         pageAbort.abort();
-        void reader.cancel().catch(() => {});
         hooks.onDone();
       }
     },

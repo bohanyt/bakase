@@ -8,9 +8,9 @@ import { microsoftParams } from "./microsoftLogin";
 import { ChangePassword } from "./ChangePassword";
 import { ChatView } from "./ChatView";
 import { CiteContext } from "./citeContext";
-import { AppsPage } from "./AppsPage";
 import { DocumentsPage } from "./DocumentsPage";
 import { FilesPage } from "./FilesPage";
+import { JembatanBrowser } from "./JembatanBrowser";
 import { DocumentPreview } from "./DocumentPreview";
 import { FilePreview } from "./FilePreview";
 import { ExtensionDialog, ExtensionUpdateNotice, HelpMenu } from "./HelpMenu";
@@ -28,23 +28,31 @@ import { ThemeToggle } from "./ThemeToggle";
 import "./App.css";
 
 type AdminPageModule = typeof import("./AdminPage");
+type AppsPageModule = typeof import("./AppsPage");
 
 /** Tab yang masih terbuka sesudah deploy bisa meminta berkas yang sudah tidak ada. */
 const AdminPage = lazy(() =>
-  import("./AdminPage").catch(() => ({ default: AdminLoadError as AdminPageModule["default"] })),
+  import("./AdminPage").catch(() => ({ default: pageLoadError("Admin") as AdminPageModule["default"] })),
+);
+const AppsPage = lazy(() =>
+  import("./AppsPage")
+    .then((m) => ({ default: m.AppsPage }))
+    .catch(() => ({ default: pageLoadError("Aplikasi") as AppsPageModule["AppsPage"] })),
 );
 
-function AdminLoadError() {
-  return (
-    <div className="loading" role="alert">
-      <div>
-        <p>Halaman Admin gagal dimuat.</p>
-        <button type="button" onClick={() => window.location.reload()}>
-          Muat ulang
-        </button>
+function pageLoadError(page: string) {
+  return function PageLoadError() {
+    return (
+      <div className="loading" role="alert">
+        <div>
+          <p>{`Halaman ${page} gagal dimuat.`}</p>
+          <button type="button" onClick={() => window.location.reload()}>
+            Muat ulang
+          </button>
+        </div>
       </div>
-    </div>
-  );
+    );
+  };
 }
 
 const SESSION_CHANNEL = "app-sesi";
@@ -137,6 +145,8 @@ function Shell({ user, authOptions, initialNotice, onLogout }: {
   const [drawer, setDrawer] = useState(false);
   // Aplikasi yang boleh dipakai user ini; menu Aplikasi hanya tampil kalau ada.
   const [apps, setApps] = useState<AppCard[]>([]);
+  // Pekerjaan rapat yang dibuka dari File Saya.
+  const [bukaRapat, setBukaRapat] = useState<string | null>(null);
   useEffect(() => {
     let active = true;
     api<AppCard[]>("/api/apps")
@@ -446,6 +456,7 @@ function Shell({ user, authOptions, initialNotice, onLogout }: {
 
   return (
     <CiteContext.Provider value={addQuote}>
+    {apps.some((app) => app.id === "laporan-it") && <JembatanBrowser key={user.id} akun={user.id} />}
     <div
       className={`app${drawer ? " drawer-open" : ""}`}
       style={{ "--sidebar-width": `${collapsed && !drawer ? 52 : width}px` } as React.CSSProperties}
@@ -466,7 +477,7 @@ function Shell({ user, authOptions, initialNotice, onLogout }: {
         onRename={rename}
         onDelete={remove}
         page={view === "documents" || view === "files" || view === "apps" ? view : null}
-        onPage={(page) => (setView(page), setDrawer(false))}
+        onPage={(page) => (setView(page), setDrawer(false), setBukaRapat(null))}
         showApps={apps.length > 0}
         onAdmin={() => (setView("admin"), setDrawer(false))}
         onPassword={() => (setView("password"), setDrawer(false))}
@@ -582,12 +593,16 @@ function Shell({ user, authOptions, initialNotice, onLogout }: {
               openId={preview?.type === "file" ? preview.file.id : null}
               onOpen={(file) => setPreview({ type: "file", file })}
               onOpenChat={openConversation}
+              rapat={apps.some((app) => app.id === "laporan-it" && app.ready)}
+              onBukaRapat={(id) => (setBukaRapat(id), setView("apps"))}
             />
           </div>
         )}
         {view === "apps" && apps.length > 0 && (
           <div className="page-pane">
-            <AppsPage apps={apps} />
+            <Suspense fallback={<div className="loading">Memuat Aplikasi…</div>}>
+              <AppsPage key={bukaRapat ?? ""} apps={apps} pekerjaan={bukaRapat} />
+            </Suspense>
           </div>
         )}
         {view === "password" && (

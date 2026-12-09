@@ -38,6 +38,44 @@ function gate() {
   return { promise, release };
 }
 
+/** Jam tiruan untuk frame halaman: timer hanya jalan saat `advance` dipanggil, jadi batas waktu
+ * unduhan bisa diuji tanpa menunggu sungguhan. */
+function fakeClock() {
+  let now = 0;
+  let nextId = 1;
+  const timers = new Map<number, { at: number; fn: () => void }>();
+  const flush = async () => {
+    for (let i = 0; i < 20; i += 1) await Promise.resolve();
+    await new Promise((resolve) => setImmediate(resolve));
+  };
+  return {
+    Date: { now: () => now },
+    setTimeout: (fn: () => void, ms = 0) => {
+      const id = nextId++;
+      timers.set(id, { at: now + ms, fn });
+      return id;
+    },
+    clearTimeout: (id?: number) => {
+      if (id !== undefined) timers.delete(id);
+    },
+    async advance(ms: number) {
+      const end = now + ms;
+      for (;;) {
+        await flush();
+        let due: [number, { at: number; fn: () => void }] | undefined;
+        for (const entry of timers) if (entry[1].at <= end && (!due || entry[1].at < due[1].at)) due = entry;
+        if (!due) break;
+        timers.delete(due[0]);
+        now = due[1].at;
+        due[1].fn();
+      }
+      now = end;
+      await flush();
+    },
+  };
+}
+type Clock = ReturnType<typeof fakeClock>;
+
 type PageFetch = (url: string, options: RequestInit) => Promise<{ ok: boolean; headers: Headers;
   body: { getReader: () => { read: () => Promise<{ done: boolean; value?: Uint8Array }>; cancel: () => Promise<void> } } }>;
 
@@ -50,7 +88,7 @@ function body(...chunks: Uint8Array[]) {
 }
 
 function fixture(frameOriginOffset = 0, probe: () => { ok: boolean } | Promise<{ ok: boolean }> = () => ({ ok: true }), tabUrl?: string,
-  pageFetch?: PageFetch) {
+  pageFetch?: PageFetch, clock?: Clock, hangFocus = false) {
   const onActivated = event<[{ windowId: number; tabId: number }]>();
   const onUpdated = event<[number, { url?: string; status?: string }]>();
   const onRemoved = event<[number]>();
@@ -58,7 +96,11 @@ function fixture(frameOriginOffset = 0, probe: () => { ok: boolean } | Promise<{
   const onMessage = event<[Message, Sender, (response: boolean) => void]>();
   const fromChat = event<[{ origin: string; source: unknown; data: Message }]>();
   const toChat = event<[Message]>();
-  const parent = { postMessage: (message: Message) => toChat.emit(message) };
+  const progress: string[] = [];
+  const parent = { postMessage: (message: Message) => {
+    if (message.type === "app:progres") progress.push(String(message.text));
+    toChat.emit(message);
+  } };
   const tabId = 7;
   let activeId = tabId;
   let beforeFiles: (() => void) | undefined;
@@ -100,7 +142,8 @@ function fixture(frameOriginOffset = 0, probe: () => { ok: boolean } | Promise<{
     };
     const context = createContext({
       location, navigation, window,
-      TextEncoder, btoa,
+      TextEncoder, btoa, AbortController,
+      ...(clock ? { setTimeout: clock.setTimeout, clearTimeout: clock.clearTimeout, Date: clock.Date } : { setTimeout, clearTimeout }),
       ...(pageFetch ? { fetch: pageFetch } : {}),
       performance: {
         timeOrigin: performance.timeOrigin + frameOriginOffset,
@@ -145,8 +188,11 @@ function fixture(frameOriginOffset = 0, probe: () => { ok: boolean } | Promise<{
       return probe();
     },
     URL, TextEncoder, TextDecoder, performance, atob,
-    crypto: { randomUUID: () => "snapshot-a" },
-    setTimeout: (callback: () => void) => queueMicrotask(callback),
+    crypto: { randomUUID: () => "test-snapshot-a" },
+    // Jeda pendek panel dijalankan langsung. Batas waktu panjang (fokus, frame macet) tetap berupa
+    // timer sungguhan tapi dipersingkat, supaya frame yang tidak pernah menjawab tetap ditinggal.
+    setTimeout: (callback: () => void, ms = 0) => (ms >= 1000 ? setTimeout(callback, 300) : queueMicrotask(callback)),
+    clearTimeout: (timer?: ReturnType<typeof setTimeout>) => clearTimeout(timer),
     chrome: {
       tabs: {
         query: async () => [{ id: activeId, windowId: 1, url: tabUrl ?? main.location.href }],
@@ -156,6 +202,8 @@ function fixture(frameOriginOffset = 0, probe: () => { ok: boolean } | Promise<{
       runtime: { onMessage, getManifest: () => manifest },
       scripting: { executeScript: async ({ target, files, func, args = [] }: Injection) => {
         if (files) beforeFiles?.();
+        // Frame yang tidak pernah selesai dimuat: injeksi skrip fokus tidak pernah selesai.
+        if (files && hangFocus) return new Promise(() => {});
         const frames = [main, child];
         const selected = target.allFrames ? frames : target.documentIds
           ? target.documentIds.map((id) => frames.find((doc) => doc.documentId === id))
@@ -196,11 +244,12 @@ function fixture(frameOriginOffset = 0, probe: () => { ok: boolean } | Promise<{
   }
   function scroll(remaining_ms = 8000) {
     const answer = next("app:hasil-aksi", "gulir");
-    send({ type: "app:aksi-halaman", pageId: "snapshot-a", id: "gulir", action: "gulir",
+    send({ type: "app:aksi-halaman", pageId: "test-snapshot-a", id: "gulir", action: "gulir",
       direction: "down", ref: "f2e1", remaining_ms });
     return answer;
   }
-  return { child, send, next, read, scroll, actions: () => actions, watchers: onActivated.size,
+  return { child, send, next, read, scroll, progress, actions: () => actions, watchers: onActivated.size,
+    runtimeMessage: (message: Message, sender: Sender) => onMessage.emit(message, sender, () => {}),
     connection: {
       frame: panelFrame, offline, retry, probes: () => probes,
       emit: (name: string) => connectionEvents.get(name)!(),
@@ -324,7 +373,7 @@ test("event tab dan URL iframe melepas snapshot aktif", async () => {
   await tab.read();
   const tabChanged = tab.next("app:halaman-berubah");
   tab.activateOtherTab();
-  assert.equal((await tabChanged).pageId, "snapshot-a");
+  assert.equal((await tabChanged).pageId, "test-snapshot-a");
   assert.equal(tab.watchers(), 0);
 
   const panel = fixture();
@@ -342,7 +391,7 @@ test("event tab dan URL iframe melepas snapshot aktif", async () => {
   const trusted = new Event("currententrychange");
   Object.defineProperty(trusted, "isTrusted", { value: true });
   panel.child.navigation.dispatchEvent(trusted);
-  assert.equal((await changed).pageId, "snapshot-a");
+  assert.equal((await changed).pageId, "test-snapshot-a");
   assert.equal(panel.watchers(), 0);
 });
 
@@ -352,7 +401,7 @@ test("verifikasi sebelum kirim mendeteksi URL iframe yang berubah sebelum event 
   assert.equal((await panel.scroll()).status, "scrolled");
   panel.child.location.href = "https://contoh.test/grid?contoh=baru";
   const checked = panel.next("app:verifikasi-hasil");
-  panel.send({ type: "app:verifikasi-halaman", pageId: "snapshot-a", id: "verifikasi" });
+  panel.send({ type: "app:verifikasi-halaman", pageId: "test-snapshot-a", id: "verifikasi" });
   assert.equal((await checked).valid, false);
   assert.equal(panel.watchers(), 0);
   assert.equal(runInContext("globalThis.__appFrameWatch", panel.child.context), null);
@@ -382,7 +431,7 @@ test("pembatalan injeksi tidak menggeser grid", async () => {
     const injection = panel.queueAction(holdPermit);
     const result = panel.scroll();
     await injection.queued;
-    panel.send({ type: "app:batal-aksi", id: "gulir", pageId: "snapshot-a" });
+    panel.send({ type: "app:batal-aksi", id: "gulir", pageId: "test-snapshot-a" });
     injection.resume();
     assert.equal((await result).status, "unavailable");
     assert.equal(panel.child.scroller.scrollTop, 0);
@@ -405,7 +454,7 @@ test("ambil tabel melaporkan progres dan berhenti jika tab berubah di tengah pem
   `, panel.child.context);
   const progress = panel.next("app:progres", "tabel");
   const result = panel.next("app:hasil-aksi", "tabel");
-  panel.send({ type: "app:aksi-halaman", pageId: "snapshot-a", id: "tabel",
+  panel.send({ type: "app:aksi-halaman", pageId: "test-snapshot-a", id: "tabel",
     action: "ambil_tabel", ref: "f2e1", remaining_ms: 62000 });
   assert.equal((await progress).rows, 18);
   panel.activateOtherTab();
@@ -487,3 +536,115 @@ test("Excel Online di atas 25 MB ditolak tanpa membaca semuanya", async () => {
   assert.equal(read, 26);
 });
 
+test("unduhan Excel Online melaporkan MB yang sudah masuk", async () => {
+  const sheet = "https://appid-my.example.com/:x:/g/personal/uji/IQAabc?e=XyZ";
+  const first = new Uint8Array(1024 * 1024);
+  first[0] = 0x50;
+  first[1] = 0x4b;
+  const panel = fixture(0, undefined, sheet, async () => ({ ok: true,
+    headers: new Headers({ "content-length": String(3 * 1024 * 1024) }),
+    body: body(first, new Uint8Array(1024 * 1024), new Uint8Array(1024 * 1024)) }));
+  const page = (await panel.read()).page as { file: { bytes: ArrayBuffer } };
+  assert.equal(page.file.bytes.byteLength, 3 * 1024 * 1024);
+  assert.deepEqual(panel.progress, [
+    "Mencatat sheet yang kamu buka…",
+    "Mengambil file Excel…",
+    "Mengambil file Excel… 0,0 dari 3,0 MB",
+    "Mengambil file Excel… 1,0 dari 3,0 MB",
+    "Mengambil file Excel… 2,0 dari 3,0 MB",
+    "Mengambil file Excel… 3,0 dari 3,0 MB",
+  ]);
+});
+
+const sheet = "https://appid-my.example.com/:x:/g/personal/uji/IQAabc?e=XyZ";
+
+/** Badan respons yang memberi satu potongan per `every` ms jam tiruan (selesai langsung saat `chunk`
+ * mengembalikan null), dan gagal saat dibatalkan. */
+function slowBody(clock: Clock, signal: AbortSignal | null | undefined, every: number, chunk: (index: number) => Uint8Array | null) {
+  let index = 0;
+  return { getReader: () => ({
+    read: () => new Promise<{ done: boolean; value?: Uint8Array }>((resolve, reject) => {
+      const value = chunk(index++);
+      if (!value) return resolve({ done: true });
+      const timer = clock.setTimeout(() => resolve({ done: false, value }), every);
+      signal?.addEventListener("abort", () => {
+        clock.clearTimeout(timer);
+        reject(new DOMException("dibatalkan", "AbortError"));
+      }, { once: true });
+    }),
+    cancel: async () => {},
+  }) };
+}
+
+test("unduhan Excel Online tanpa data dibatalkan setelah 60 detik menunggu byte pertama, lalu halaman dibaca dari layar", async () => {
+  const clock = fakeClock();
+  let aborted = false;
+  const panel = fixture(0, undefined, sheet, async (_url, options) => {
+    options.signal?.addEventListener("abort", () => { aborted = true; });
+    return { ok: true, headers: new Headers(), body: slowBody(clock, options.signal, 10 * 60_000, () => new Uint8Array([0x50, 0x4b])) };
+  }, clock);
+  const reading = panel.read();
+  await clock.advance(59_000);
+  assert.equal(aborted, false, "byte pertama masih ditunggu");
+  await clock.advance(2_000);
+  const result = await reading;
+  assert.ok(aborted);
+  assert.equal((result.page as { file?: unknown } | undefined)?.file, undefined);
+  // Lanjut membaca layar seperti halaman biasa (di fixture ini alamat frame berbeda dari tab,
+  // jadi pembacaannya sendiri berakhir dengan pesan error biasa, bukan batas waktu).
+  assert.ok(panel.progress.includes("Membaca struktur halaman…"), panel.progress.join(" | "));
+});
+
+test("byte pertama yang datang setelah 40 detik tetap diterima", async () => {
+  const clock = fakeClock();
+  const panel = fixture(0, undefined, sheet, async (_url, options) => ({ ok: true, headers: new Headers(),
+    body: slowBody(clock, options.signal, 40_000, (index) => (index === 0 ? new Uint8Array([0x50, 0x4b, 3, 4]) : null)) }), clock);
+  const reading = panel.read();
+  await clock.advance(80_000);
+  const page = (await reading).page as { file?: { bytes: ArrayBuffer } };
+  assert.equal(page.file?.bytes.byteLength, 4);
+});
+
+test("unduhan yang menetes pelan dilaporkan tiap 5 detik dan dihentikan setelah 5 menit", async () => {
+  const clock = fakeClock();
+  let abortedAt: number | null = null;
+  const panel = fixture(0, undefined, sheet, async (_url, options) => {
+    options.signal?.addEventListener("abort", () => { abortedAt ??= clock.Date.now(); });
+    // Satu byte tiap 2 detik: tidak pernah macet 30 detik, tapi tidak pernah selesai.
+    return { ok: true, headers: new Headers(),
+      body: slowBody(clock, options.signal, 2_000, (index) => (index === 0 ? new Uint8Array([0x50, 0x4b]) : new Uint8Array([1]))) };
+  }, clock);
+  const reading = panel.read();
+  await clock.advance(320_000);
+  const result = await reading;
+  assert.equal(abortedAt, 300_000);
+  assert.equal((result.page as { file?: unknown } | undefined)?.file, undefined);
+  // Ukurannya jauh di bawah 512 KB, jadi setiap kabar di sini datang dari batas waktu: data tiap
+  // 2 detik dilaporkan tiap 6 detik (kelipatan 2 pertama yang lewat 5 detik), sekitar 50 kali dalam
+  // 5 menit. Batas 20 detik hanya memberi sekitar 14.
+  const reports = panel.progress.filter((text) => /^Mengambil file Excel… \d+,\d MB$/.test(text));
+  assert.ok(reports.length >= 45 && reports.length <= 55, `${reports.length} kabar`);
+});
+
+test("kabar unduhan dengan token lain atau dari tab lain tidak diteruskan", async () => {
+  const sheet = "https://appid-my.example.com/:x:/g/personal/uji/IQAabc?e=XyZ";
+  const fake = { type: "app:unduh-excel", loaded: 9 * 1024 * 1024, total: 10 * 1024 * 1024 };
+  let panel: ReturnType<typeof fixture> | undefined;
+  panel = fixture(0, undefined, sheet, async () => {
+    // Token di fixture selalu "test-snapshot-a" (crypto.randomUUID tiruan).
+    panel?.runtimeMessage({ ...fake, token: "salah" }, { tab: { id: 7 }, documentId: "utama-a" });
+    panel?.runtimeMessage({ ...fake, token: "test-snapshot-a" }, { tab: { id: 99 }, documentId: "lain" });
+    return { ok: true, headers: new Headers(), body: body(new Uint8Array([0x50, 0x4b])) };
+  });
+  await panel.read();
+  assert.ok(!panel.progress.some((text) => text.includes("9,0")), panel.progress.join(" | "));
+});
+
+test("injeksi fokus yang tidak pernah selesai tidak menahan unduhan Excel", async () => {
+  const sheet = "https://appid-my.example.com/:x:/g/personal/uji/IQAabc?e=XyZ";
+  const panel = fixture(0, undefined, sheet, async () => ({ ok: true, headers: new Headers(),
+    body: body(new Uint8Array([0x50, 0x4b, 3, 4])) }), undefined, true);
+  const page = (await panel.read()).page as { file: { bytes: ArrayBuffer }; focus: string };
+  assert.equal(page.file.bytes.byteLength, 4);
+  assert.equal(page.focus, "");
+});

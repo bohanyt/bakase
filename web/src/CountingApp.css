@@ -1,0 +1,146 @@
+.counting-form,
+.counting-warehouses {
+  display: grid;
+  gap: 12px;
+}
+
+.counting-form > button {
+  justify-self: start;
+}
+
+.counting-inputs,
+.counting-totals {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 210px), 1fr));
+  gap: 12px;
+}
+
+.counting-field {
+  display: grid;
+  align-content: start;
+  gap: 6px;
+  min-width: 0;
+  font-size: 0.87rem;
+}
+
+.counting-field input,
+.counting-field select {
+  box-sizing: border-box;
+  min-width: 0;
+  width: 100%;
+  padding: 6px 8px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--bg);
+  color: var(--fg);
+  font: inherit;
+}
+
+.counting-settings,
+.counting-mapping {
+  min-width: 0;
+  margin: 0;
+  padding: 10px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+}
+
+.counting-settings {
+  display: grid;
+  gap: 12px;
+}
+
+.counting-settings legend,
+.counting-mapping legend {
+  font-size: 0.87rem;
+  font-weight: 600;
+}
+
+.counting-steps,
+.counting-downloads {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 16px;
+}
+
+.counting-steps label {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 0.87rem;
+}
+
+.counting-order select {
+  padding: 4px 8px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--bg);
+  color: var(--fg);
+  font: inherit;
+}
+
+.counting-order select:disabled {
+  opacity: 0.6;
+}
+
+.counting-steps .laporan-meta {
+  flex-basis: 100%;
+}
+
+.counting-result {
+  padding-top: 14px;
+  border-top: 1px solid var(--line);
+}
+
+.counting-result-head {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.counting-app .counting-result-head h3 {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  margin: 0;
+  font-size: 1.45rem;
+}
+
+.counting-equal svg { color: light-dark(#217647, #75d7a5); }
+.counting-different svg { color: light-dark(#9f4b12, #ffba7a); }
+
+.counting-download {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.counting-totals {
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 136px), 1fr));
+  margin: 12px 0;
+}
+
+.counting-totals > div {
+  padding: 9px 11px;
+  border-radius: 8px;
+  background: var(--side);
+  overflow-wrap: anywhere;
+}
+
+.counting-totals dt {
+  color: var(--muted);
+  font-size: 0.82rem;
+}
+
+.counting-totals dd {
+  margin: 3px 0 0;
+  font-size: 1.15rem;
+  font-weight: 600;
+}
+
+.counting-app .laporan-tutorial ul {
+  margin: 6px 0 0;
+  padding-left: 20px;
+  overflow-wrap: anywhere;
+}

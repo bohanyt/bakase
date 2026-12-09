@@ -12,6 +12,7 @@ pub(crate) const COMMAND: &str = "__baca-gambar";
 const MEMORY_BYTES: usize = 768 * 1024 * 1024;
 const MAX_HEADER: usize = 256 * 1024;
 const TIME_LIMIT: Duration = Duration::from_secs(120);
+pub(super) const TIMEOUT: &str = "Waktu pembaca gambar habis.";
 
 #[derive(Serialize, Deserialize)]
 pub(super) struct Request {
@@ -114,7 +115,7 @@ pub(super) async fn visit(request: Request, emit: &mut Accept<'_>) -> Result<Cou
 async fn visit_process(exe: &Path, request: Request, emit: &mut Accept<'_>) -> Result<Counts> {
     let result = tokio::time::timeout(TIME_LIMIT, visit_inner(exe, request, emit))
         .await
-        .map_err(|_| anyhow!("Waktu pembaca gambar habis."))??;
+        .map_err(|_| anyhow!(TIMEOUT))??;
     match result {
         Frame::Done(counts) => Ok(counts),
         _ => anyhow::bail!("Keluaran pembaca gambar tidak sesuai."),
@@ -186,10 +187,7 @@ async fn visit_inner(exe: &Path, request: Request, emit: &mut Accept<'_>) -> Res
         .ok_or_else(|| anyhow!("Kanal keluaran tidak tersedia."))?;
     let mut duplicate = 0;
     loop {
-        ensure!(
-            started.elapsed() < TIME_LIMIT,
-            "Waktu pembaca gambar habis."
-        );
+        ensure!(started.elapsed() < TIME_LIMIT, TIMEOUT);
         let length = out.read_u32_le().await? as usize;
         ensure!(
             length <= MAX_HEADER,
@@ -211,10 +209,7 @@ async fn visit_inner(exe: &Path, request: Request, emit: &mut Accept<'_>) -> Res
             }
             mut result @ (Frame::Done(_) | Frame::Place(_)) => {
                 ensure!(child.wait().await?.success(), "Pembaca gambar gagal.");
-                ensure!(
-                    started.elapsed() < TIME_LIMIT,
-                    "Waktu pembaca gambar habis."
-                );
+                ensure!(started.elapsed() < TIME_LIMIT, TIMEOUT);
                 if let Frame::Done(counts) = &mut result {
                     counts.duplicate = duplicate;
                 }

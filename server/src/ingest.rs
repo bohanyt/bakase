@@ -19,6 +19,9 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use tantivy::IndexWriter;
 
+mod salinan;
+mod templat;
+
 /// Panjang satu potongan, dalam karakter.
 const CHUNK_CHARS: usize = 1_500;
 /// Potongan sependek ini tidak ditutup walau baris berikutnya panjang, supaya judul
@@ -65,18 +68,22 @@ pub mod status {
     pub const ARCHIVE: &str = "archive";
     /// Sedang dibaca; kalau proses berhenti, file ini dibaca ulang di ingest berikutnya.
     pub const PENDING: &str = "pending";
+    /// Isinya sama persis dengan file lain di sumber yang sama (`salinan_dari`): hanya entri
+    /// nama yang diindeks, supaya isi yang sama tidak muncul berulang di pencarian.
+    pub const SALINAN: &str = "salinan";
 }
 
 // Menandai baris v4 yang sudah punya entri nama dan lokasi. Baris v4 lama
 // dengan status yang sama diproses lagi oleh ingest biasa.
 pub const NAME_ONLY_VERSION: i64 = INDEX_VERSION + 2;
 
+/// Versi isi spreadsheet (xlsx, xlsm, xls, ods). Naik setiap kali `sheet::to_text` berubah,
+/// supaya ingest biasa membaca ulang semua spreadsheet sekali. 9: kolom kosong dibuang.
+const SHEET_VERSION: i64 = INDEX_VERSION + 5;
+
 fn indexed_version(ext: &str, state: &str, has_chunks: bool, pages: u32) -> i64 {
     match state {
         status::ARCHIVE if ext == "pdf" && pages == 1 => INDEX_VERSION + 4,
-        status::OK | status::EMPTY | status::FAILED | status::ARCHIVE if ext == "xls" => {
-            INDEX_VERSION + 3
-        }
         status::OK | status::VISION | status::ARCHIVE => content_version(ext),
         status::SCAN if has_chunks => content_version(ext),
         _ => NAME_ONLY_VERSION,
@@ -87,15 +94,22 @@ fn indexed_version(ext: &str, state: &str, has_chunks: bool, pages: u32) -> i64 
 fn xls_archive_fallback_gets_the_same_new_version_as_native_text() {
     assert_eq!(
         indexed_version("xls", status::ARCHIVE, true, 0),
-        INDEX_VERSION + 3
+        SHEET_VERSION
+    );
+    assert_eq!(indexed_version("xls", status::OK, true, 0), SHEET_VERSION);
+    // Seperti xlsx: xls kosong atau gagal hanya punya entri nama, dan entri itu harus bisa
+    // dicari (`documents::name_only` memeriksa NAME_ONLY_VERSION).
+    assert_eq!(
+        indexed_version("xls", status::FAILED, false, 0),
+        NAME_ONLY_VERSION
     );
     assert_eq!(
-        indexed_version("xls", status::OK, true, 0),
-        INDEX_VERSION + 3
+        indexed_version("xls", status::EMPTY, false, 0),
+        NAME_ONLY_VERSION
     );
     assert_eq!(
         indexed_version("xlsx", status::ARCHIVE, true, 0),
-        INDEX_VERSION + 1
+        SHEET_VERSION
     );
 }
 
@@ -186,11 +200,15 @@ pub(crate) fn document_years(
     years
 }
 
-/// Versi isi potongan yang tersimpan di `documents.version`. Spreadsheet satu versi di atas
-/// yang lain sejak dipotong per tabel. Pembangunan index v4 memproses semua file;
+/// Versi isi potongan yang tersimpan di `documents.version`. Spreadsheet memakai
+/// `SHEET_VERSION` sendiri. Pembangunan index v4 memproses semua file;
 /// potongan model yang filenya masih sama disalin dari index sebelumnya.
 fn content_version(ext: &str) -> i64 {
-    INDEX_VERSION + i64::from(is_sheet(ext))
+    if is_sheet(ext) {
+        SHEET_VERSION
+    } else {
+        INDEX_VERSION
+    }
 }
 
 /// Jenis file yang nomor halamannya berarti (halaman PDF, slide presentasi).
@@ -680,6 +698,10 @@ struct Existing {
     indexed_at: i64,
     /// Baris sudah punya tanggal dokumen.
     dated: bool,
+    /// PDF formulir yang lapisan teksnya hanya templat (lihat `templat`).
+    templat: bool,
+    /// Lapisan teks PDF terbaca saat baris ini terakhir dibaca.
+    native_text: bool,
 }
 
 async fn load_existing(
@@ -691,10 +713,11 @@ async fn load_existing(
         let (sidecar, dated) = if table == INDEX_TABLE {
             (
                 "sidecar",
-                "date_version, date_indexed_at, indexed_at, doc_date IS NOT NULL",
+                "date_version, date_indexed_at, indexed_at, doc_date IS NOT NULL, templat,
+                 sidik_teks IS NOT NULL AND sidik_teks_at IS indexed_at",
             )
         } else {
-            ("0", "0, NULL, 0, 0")
+            ("0", "0, NULL, 0, 0, 0, 0")
         };
         let mut stmt = c.prepare(&format!(
             "SELECT id, source, rel_path, size, mtime, visibility, root, version, status, chunks, pages, {sidecar}, {dated} FROM {table}",
@@ -717,6 +740,8 @@ async fn load_existing(
                     date_indexed_at: r.get(13)?,
                     indexed_at: r.get(14)?,
                     dated: r.get(15)?,
+                    templat: r.get::<_, i64>(16)? != 0,
+                    native_text: r.get(17)?,
                 },
             ))
         })?;
@@ -736,8 +761,11 @@ struct Job<'a> {
     /// Teks hasil baca ARCHIVE untuk file ini, kalau ada.
     sidecar: Option<PathBuf>,
     sidecar_print: i64,
+    office_hash_mismatch: bool,
     /// Tanggal upload ke ARCHIVE, cadangan terakhir untuk tanggal dokumen.
     uploaded: Option<time::Date>,
+    /// PDF formulir: teks ARCHIVE atau model dipakai kalau lebih lengkap dari teks aslinya.
+    templat: bool,
 }
 
 struct RowUpdate {
@@ -754,6 +782,8 @@ struct RowUpdate {
     /// Tanggal dokumen `YYYY-MM-DD` dan asalnya, kalau diketahui.
     doc_date: Option<(String, &'static str)>,
     scan_labels: Vec<(u32, scan::Kinds)>,
+    /// Sidik teks asli PDF yang terbaca (lihat `templat`).
+    sidik_teks: Option<String>,
 }
 
 /// Hak akses dan folder asal satu sumber, seperti yang dipakai ingest ini. Server hanya
@@ -820,7 +850,8 @@ async fn save_rows(db: &Db, rows: Vec<RowUpdate>, label: &Label) -> Result<()> {
                 &format!("UPDATE {INDEX_TABLE} SET title = ?2, kind = ?3, pages = ?4, chunks = ?5, status = ?6,
                  size = ?7, mtime = ?8, visibility = ?9, version = ?10, indexed_at = ?11, root = ?12,
                  sidecar = ?13, doc_date = ?14, doc_date_from = ?15, date_version = ?16,
-                 date_indexed_at = ?11
+                 date_indexed_at = ?11, sidik_isi = NULL, salinan_dari = NULL, sidik_teks = ?17,
+                 sidik_teks_at = ?11
                  WHERE id = ?1"),
             )?;
             // Milidetik, sedangkan binary tanpa tanggal dokumen menulis detik: penulisan ulang
@@ -844,7 +875,8 @@ async fn save_rows(db: &Db, rows: Vec<RowUpdate>, label: &Label) -> Result<()> {
                     r.sidecar,
                     r.doc_date.as_ref().map(|(d, _)| d),
                     r.doc_date.as_ref().map(|(_, from)| *from),
-                    DATE_VERSION
+                    DATE_VERSION,
+                    r.sidik_teks
                 ])?;
                 for (page, kinds) in &r.scan_labels {
                     scan::save_page(&tx, r.id, *page, r.pages, kinds)?;
@@ -865,11 +897,72 @@ struct Counts {
     chunks: usize,
     truncated: usize,
     by_status: BTreeMap<String, usize>,
+    salinan: salinan::Hasil,
+    templat: templat::Hasil,
+    /// Putaran ulang: status dan jumlah potongan sebelumnya dari file yang diproses.
+    prev: Vec<(String, i64)>,
 }
+
+/// Putaran tambahan paling banyak untuk salinan yang kehilangan file aslinya.
+const SALINAN_PASSES: usize = 2;
 
 impl Counts {
     fn status(&mut self, status: &str) {
         *self.by_status.entry(status.to_string()).or_default() += 1;
+    }
+
+    /// File yang perlu dibaca ulang di putaran berikutnya: salinan yang kehilangan file
+    /// aslinya dan PDF formulir yang baru dikenali.
+    fn again(&self) -> HashSet<String> {
+        self.salinan
+            .ulang
+            .iter()
+            .chain(&self.templat.baru)
+            .cloned()
+            .collect()
+    }
+
+    /// Hitungan setelah putaran ulang `next`, yang hanya memproses file dari `again`.
+    /// Status file itu di putaran ini diganti status dari putaran ulang.
+    fn then(mut self, next: Counts) -> Counts {
+        for (state, chunks) in &next.prev {
+            if let Some(n) = self.by_status.get_mut(state) {
+                *n = n.saturating_sub(1);
+            }
+            self.chunks = self
+                .chunks
+                .saturating_sub(usize::try_from(*chunks).unwrap_or(0));
+        }
+        for (state, n) in next.by_status {
+            *self.by_status.entry(state).or_default() += n;
+        }
+        self.read += next.read;
+        self.unchanged = self.unchanged.saturating_sub(next.read);
+        self.chunks += next.chunks;
+        self.truncated += next.truncated;
+        self.salinan = salinan::Hasil {
+            baru: self.salinan.baru + next.salinan.baru,
+            dibaca_ulang_tadi: self.salinan.dibaca_ulang_tadi + self.salinan.ulang.len(),
+            ..next.salinan
+        };
+        self.templat = templat::Hasil {
+            baru_tadi: self.templat.baru_tadi + self.templat.baru.len(),
+            ..next.templat
+        };
+        self
+    }
+
+    /// File yang baru ditandai salinan dihitung sebagai salinan tanpa potongan.
+    fn marked(&mut self, jadi: &[(String, i64)]) {
+        for (state, chunks) in jadi {
+            if let Some(n) = self.by_status.get_mut(state) {
+                *n = n.saturating_sub(1);
+            }
+            self.status(status::SALINAN);
+            self.chunks = self
+                .chunks
+                .saturating_sub(usize::try_from(*chunks).unwrap_or(0));
+        }
     }
 
     fn print(&self, name: &str) {
@@ -889,6 +982,7 @@ impl Counts {
             (status::TOO_BIG, "terlalu besar"),
             (status::VISION, "dibaca model"),
             (status::ARCHIVE, "teks dari ARCHIVE"),
+            (status::SALINAN, "salinan file lain"),
         ];
         let parts: Vec<String> = labels
             .iter()
@@ -911,6 +1005,35 @@ impl Counts {
                 String::new()
             }
         );
+        let salinan = &self.salinan;
+        if salinan.total > 0 || salinan.dibaca_ulang_tadi > 0 || !salinan.ulang.is_empty() {
+            let mut line = format!(
+                "  salinan (isi sama dengan file lain, hanya namanya diindeks): {} · baru {}",
+                thousands(salinan.total),
+                thousands(salinan.baru)
+            );
+            if salinan.dibaca_ulang_tadi > 0 {
+                line += &format!(
+                    " · dibaca ulang karena file aslinya hilang atau berubah {}",
+                    thousands(salinan.dibaca_ulang_tadi)
+                );
+            }
+            if !salinan.ulang.is_empty() {
+                line += &format!(
+                    " · dibaca ulang di ingest berikutnya {}",
+                    thousands(salinan.ulang.len())
+                );
+            }
+            println!("{line}");
+        }
+        let templat = &self.templat;
+        if templat.total > 0 {
+            println!(
+                "  PDF formulir (teks asli hanya templat; isi dari teks ARCHIVE atau model): {} · baru {}",
+                thousands(templat.total),
+                thousands(templat.baru_tadi + templat.baru.len())
+            );
+        }
     }
 }
 
@@ -978,6 +1101,16 @@ async fn ingest_documents(cfg: &Config, rebuild: bool, vision: Option<&Llm>) -> 
     }
 
     let _lock = ingest_lock(&cfg.data_dir)?;
+    // shared storage bisa mengirim manifest lebih dulu daripada berkasnya.
+    let mut snapshots = HashMap::new();
+    for source in &cfg.sources {
+        if crate::acl::is_big_five(&source.name) {
+            let path = source.path.clone();
+            let snapshot = tokio::task::spawn_blocking(move || archive_snapshot(&path)).await?
+                .map_err(|_| anyhow::anyhow!("Snapshot Big Five belum lengkap atau tidak valid. Selesaikan sinkronisasi sebelum ingest."))?;
+            snapshots.insert(source.name.as_str(), snapshot);
+        }
+    }
     let index_dir = search::version_dir(&cfg.data_dir, INDEX_VERSION);
     let marker = index_dir.join(search::COMPLETE);
     // Pembaca folder versi lain tetap berjalan. Pembaca versi ini harus pindah slot dulu.
@@ -1052,23 +1185,65 @@ async fn ingest_documents(cfg: &Config, rebuild: bool, vision: Option<&Llm>) -> 
             );
             continue;
         }
-        let counts = ingest_source(
+        let snapshot = snapshots.remove(source.name.as_str());
+        let office_hash_mismatches = snapshot.as_ref().map_or(0, |files| {
+            files
+                .values()
+                .filter(|file| file.office_hash_mismatch)
+                .count()
+        });
+        let mut counts = ingest_source(
             &db,
             &index,
             &mut writer,
             source,
             &existing,
             &legacy,
-            root,
+            root.clone(),
             building,
             previous.as_ref(),
             &mut seen,
             vision,
             data_dir.as_deref(),
+            snapshot.clone(),
+            None,
         )
         .await?;
+        // Salinan yang file aslinya hilang langsung dibaca ulang, tidak menunggu ingest
+        // berikutnya. Putaran kedua juga memindahkan salinan lain ke file asli yang baru.
+        for _ in 0..SALINAN_PASSES {
+            let only = counts.again();
+            if only.is_empty() {
+                break;
+            }
+            let fresh = load_existing(&db, index.table()).await?;
+            let next = ingest_source(
+                &db,
+                &index,
+                &mut writer,
+                source,
+                &fresh,
+                &legacy,
+                root.clone(),
+                building,
+                previous.as_ref(),
+                &mut seen,
+                vision,
+                data_dir.as_deref(),
+                snapshot.clone(),
+                Some(&only),
+            )
+            .await?;
+            counts = counts.then(next);
+        }
         scanned.insert(source.name.as_str());
         counts.print(&source.name);
+        if office_hash_mismatches > 0 {
+            println!(
+                "Big Five: {} file Office dengan metadata shared storage (diterima lewat teks ARCHIVE)",
+                thousands(office_hash_mismatches)
+            );
+        }
         summary.read += counts.read;
     }
 
@@ -1189,6 +1364,9 @@ async fn ingest_source(
     seen: &mut HashSet<(String, String)>,
     vision: Option<&Llm>,
     data_dir: Option<&Path>,
+    snapshot: Option<ArchiveSnapshot>,
+    // Hanya file ini (`rel_path`) yang diproses; dipakai putaran ulang salinan.
+    only: Option<&HashSet<String>>,
 ) -> Result<Counts> {
     let label = Label {
         visibility: serde_json::to_string(&source.visibility)?,
@@ -1198,21 +1376,31 @@ async fn ingest_source(
     let mut counts = Counts::default();
     let root = source.path.clone();
     let skip = data_dir.map(Path::to_path_buf);
-    let files = tokio::task::spawn_blocking(move || {
-        let mut out = Vec::new();
-        walk(&root, skip.as_deref(), &mut out)?;
-        out.sort();
-        Ok::<_, std::io::Error>(out)
-    })
-    .await?
-    .with_context(|| format!("folder sumber {} gagal dipindai", source.name))?;
+    let mut files = if let Some(snapshot) = &snapshot {
+        snapshot.keys().cloned().collect()
+    } else {
+        tokio::task::spawn_blocking(move || {
+            let mut out = Vec::new();
+            walk(&root, skip.as_deref(), &mut out)?;
+            Ok::<_, std::io::Error>(out)
+        })
+        .await?
+        .with_context(|| format!("folder sumber {} gagal dipindai", source.name))?
+    };
+    files.sort();
     let uploads = archive_upload_dates(&source.path);
 
     let mut jobs = Vec::new();
     let mut stale = Vec::new();
     for path in files {
+        let rel = rel_path(&source.path, &path);
+        if let Some(only) = only
+            && !rel.as_ref().is_some_and(|rel| only.contains(rel))
+        {
+            continue;
+        }
         counts.files += 1;
-        let Some(rel) = rel_path(&source.path, &path) else {
+        let Some(rel) = rel else {
             counts.status(status::UNSUPPORTED);
             continue;
         };
@@ -1222,7 +1410,21 @@ async fn ingest_source(
         let key = (source.name.clone(), rel.clone());
         let old = existing.get(&key);
         seen.insert(key.clone());
-        let (sidecar, sidecar_print) = archive_sidecar(&path);
+        if only.is_some()
+            && let Some(row) = old
+        {
+            counts.prev.push((row.status.clone(), row.chunks));
+        }
+        let ArchiveSnapshotFile {
+            sidecar: (sidecar, sidecar_print),
+            office_hash_mismatch,
+        } = match &snapshot {
+            Some(snapshot) => snapshot.get(&path).cloned().unwrap_or_default(),
+            None => ArchiveSnapshotFile {
+                sidecar: archive_sidecar(&path),
+                ..ArchiveSnapshotFile::default()
+            },
+        };
         let uploaded = path
             .file_name()
             .and_then(|n| n.to_str())
@@ -1239,6 +1441,7 @@ async fn ingest_source(
         if let Some(row) = old
             && row.size == size
             && row.mtime == mtime
+            && (!office_hash_mismatch || matches!(row.status.as_str(), status::ARCHIVE | status::SALINAN))
             // Teks ARCHIVE hanya berpengaruh untuk file yang tidak terbaca sendiri.
             && (!uses_sidecar(&row.status) || row.sidecar == stored_print(&row.status, sidecar_print))
             && row.visibility == label.visibility
@@ -1255,6 +1458,15 @@ async fn ingest_source(
             && (row.status == status::VISION || row.dated || uploaded.is_none())
             // Ingest rutin dengan --vision mencoba lagi gambar dan scan.
             && !(!building && vision.is_some() && matches!(row.status.as_str(), status::SCAN | status::IMAGE))
+            // PDF formulir: teks ARCHIVE berubah atau baru dicoba, dan --vision untuk yang isinya
+            // masih dari teks ARCHIVE.
+            && !(row.templat && row.status == status::OK && row.sidecar != stored_print(status::OK, sidecar_print))
+            && !(row.templat
+                && row.native_text
+                && !building
+                && vision.is_some()
+                && row.status == status::ARCHIVE
+                && u64::try_from(row.size).is_ok_and(|size| size <= scan::MAX_BYTES))
         {
             counts.unchanged += 1;
             counts.chunks += usize::try_from(row.chunks).unwrap_or(0);
@@ -1300,7 +1512,9 @@ async fn ingest_source(
             carry,
             sidecar,
             sidecar_print,
+            office_hash_mismatch,
             uploaded,
+            templat: old.is_some_and(|row| row.templat),
         });
     }
 
@@ -1311,16 +1525,46 @@ async fn ingest_source(
         let ext = extension(&job.path);
         let size = u64::try_from(job.size).unwrap_or(u64::MAX);
         let carried = match job.carry {
-            Some((index, id, chunks, pages)) => carry_vision(index, id, chunks, pages)?,
+            Some((index, id, chunks, pages)) if !job.office_hash_mismatch => {
+                carry_vision(index, id, chunks, pages)?
+            }
             _ => None,
         };
         let mut extracted = match carried {
             Some(extracted) => extracted,
-            None if job.size < 0 => Extracted::skipped(status::FAILED),
+            None if job.office_hash_mismatch || job.size < 0 => Extracted::skipped(status::FAILED),
             None => extract_file(job.path.clone(), ext.clone(), size).await,
         };
+        let native_pdf = ext == "pdf" && extracted.status == status::OK;
+        let sidik_teks = native_pdf
+            .then(|| templat::sidik_teks(extracted.chunks.iter().map(|(_, text)| text.as_str())));
+        // PDF formulir: teks ARCHIVE dipakai kalau lebih lengkap dari teks aslinya (isian tulisan
+        // tangan atau gambar), lalu dengan --vision menjadi petunjuk untuk model.
+        let mut hint = None;
+        if job.templat
+            && native_pdf
+            && let Some(sidecar) = job.sidecar.clone()
+        {
+            match read_sidecar(&sidecar, &ext, extracted.pages).await {
+                SidecarRead::Text(read)
+                    if templat::archive_is_fuller(&read.chunks, &extracted.chunks) =>
+                {
+                    hint = Some(
+                        read.chunks
+                            .iter()
+                            .map(|(_, text)| text.as_str())
+                            .collect::<Vec<_>>()
+                            .join("\n"),
+                    );
+                    extracted = read.dated_like(&extracted);
+                }
+                SidecarRead::Failed => job.sidecar_print = 0,
+                _ => {}
+            }
+        }
         // Teks ARCHIVE dipakai sebelum model, supaya file yang sudah dibaca ARCHIVE tidak dikirim ke model.
-        if uses_sidecar(extracted.status)
+        if hint.is_none()
+            && uses_sidecar(extracted.status)
             && let Some(sidecar) = job.sidecar.clone()
         {
             match read_sidecar(&sidecar, &ext, extracted.pages).await {
@@ -1331,10 +1575,17 @@ async fn ingest_source(
             }
         }
         if let Some(llm) = vision
-            && (extracted.status == status::SCAN || extracted.status == status::IMAGE)
-            && let Some(read) = read_with_vision(db, &job.path, &ext, size, async |input, extra| {
-                llm.respond(input, extra).await
-            })
+            && (extracted.status == status::SCAN
+                || extracted.status == status::IMAGE
+                || hint.is_some())
+            && let Some(read) = read_with_vision_hint(
+                db,
+                &job.path,
+                &ext,
+                size,
+                hint.as_deref(),
+                async |input, extra| llm.respond(input, extra).await,
+            )
             .await
             && job
                 .path
@@ -1343,13 +1594,13 @@ async fn ingest_source(
         {
             extracted = read.dated_like(&extracted);
         }
-        Ok::<_, anyhow::Error>((job, ext, extracted))
+        Ok::<_, anyhow::Error>((job, ext, extracted, sidik_teks))
     }))
     .buffer_unordered(PARALLEL);
 
     let mut pending: Vec<RowUpdate> = Vec::new();
     while let Some(result) = results.next().await {
-        let (job, ext, mut extracted) = result?;
+        let (job, ext, mut extracted, sidik_teks) = result?;
         if extracted.status == XLS_PREPARATION_FAILED {
             if let Some(old) = existing.get(&(source.name.clone(), job.rel.clone()))
                 && old.chunks > 0
@@ -1434,6 +1685,7 @@ async fn ingest_source(
             sidecar: stored_print(extracted.status, job.sidecar_print),
             doc_date: date.map(|d| (d.date.to_string(), d.from)),
             scan_labels: extracted.scan_labels,
+            sidik_teks,
         });
         if pending.len() >= COMMIT_EVERY {
             writer.commit()?;
@@ -1446,6 +1698,10 @@ async fn ingest_source(
     if total >= COMMIT_EVERY {
         eprintln!();
     }
+    counts.salinan = salinan::tandai(db, index, writer, &source.name, &acl, seen).await?;
+    let jadi = std::mem::take(&mut counts.salinan.jadi);
+    counts.marked(&jadi);
+    counts.templat = templat::tandai(db, index, &source.name, seen).await?;
     Ok(counts)
 }
 
@@ -1484,9 +1740,190 @@ fn document_date(title: &str, ext: &str, extracted: &Extracted) -> Option<docdat
 const ARCHIVE_TEXT_DIR: &str = ".extracted-text";
 const MAX_SIDECAR_BYTES: u64 = 20 * 1024 * 1024;
 
+type ArchiveSnapshot = HashMap<PathBuf, ArchiveSnapshotFile>;
+
+#[derive(Clone, Default)]
+struct ArchiveSnapshotFile {
+    sidecar: (Option<PathBuf>, i64),
+    office_hash_mismatch: bool,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ArchiveManifest {
+    expected_approved: usize,
+    documents: Vec<ArchiveDocument>,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ArchiveDocument {
+    id: String,
+    revision: String,
+    name: String,
+    text_sha256: Option<String>,
+}
+
+fn lowercase_hex(value: &str) -> bool {
+    value
+        .bytes()
+        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+pub(crate) fn archive_revisioned_name(name: &str) -> Option<(&str, &str, &str)> {
+    let (id, rest) = name.split_once('_')?;
+    let (revision, title) = rest.split_once('_')?;
+    let prefix = id.get(..8)?;
+    if id.len() <= 64
+        && lowercase_hex(prefix)
+        && id
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        && revision.len() == 64
+        && lowercase_hex(revision)
+        && !title.is_empty()
+    {
+        Some((id, revision, title))
+    } else {
+        None
+    }
+}
+
+fn archive_snapshot(root: &Path) -> Result<ArchiveSnapshot> {
+    use sha2::{Digest, Sha256};
+    fn checked_file(path: &Path, limit: u64, require_local: bool) -> Result<File> {
+        let info = fs::symlink_metadata(path)?;
+        anyhow::ensure!(info.is_file() && info.len() > 0 && info.len() <= limit);
+        // Membuka placeholder shared storage dapat memicu pengunduhan.
+        #[cfg(windows)]
+        if require_local {
+            use std::os::windows::fs::MetadataExt;
+            use windows_sys::Win32::Storage::FileSystem::{
+                FILE_ATTRIBUTE_OFFLINE, FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS,
+                FILE_ATTRIBUTE_RECALL_ON_OPEN,
+            };
+            let placeholder = FILE_ATTRIBUTE_OFFLINE
+                | FILE_ATTRIBUTE_RECALL_ON_OPEN
+                | FILE_ATTRIBUTE_RECALL_ON_DATA_ACCESS;
+            anyhow::ensure!(info.file_attributes() & placeholder == 0);
+        }
+        #[cfg(not(windows))]
+        let _ = require_local;
+        Ok(File::open(path)?)
+    }
+    fn hash_matches(mut file: File, expected: &str) -> Result<bool> {
+        use std::io::Read;
+        let mut hasher = Sha256::new();
+        let mut buffer = [0; 64 * 1024];
+        loop {
+            let read = file.read(&mut buffer)?;
+            if read == 0 {
+                break;
+            }
+            hasher.update(&buffer[..read]);
+        }
+        Ok(hex::encode(hasher.finalize()) == expected)
+    }
+    let file = checked_file(&root.join(".archive-snapshot.json"), 2 * 1024 * 1024, false)?;
+    let manifest: ArchiveManifest = serde_json::from_reader(file)?;
+    anyhow::ensure!(manifest.documents.len() == manifest.expected_approved);
+    let texts = root.join(ARCHIVE_TEXT_DIR);
+    let mut ids = HashSet::new();
+    let mut files = HashMap::new();
+    for entry in manifest.documents {
+        let (id, revision, title) =
+            archive_revisioned_name(&entry.name).context("nama dokumen snapshot tidak valid")?;
+        let (title, extension) = title.rsplit_once('.').context("ekstensi snapshot hilang")?;
+        anyhow::ensure!(id == entry.id && revision == entry.revision && ids.insert(entry.id));
+        anyhow::ensure!(
+            !title.is_empty()
+                && title.chars().count() <= 70
+                && !title
+                    .chars()
+                    .any(|c| c.is_control() || "<>:\"/\\|?*".contains(c))
+                && matches!(extension, "pdf" | "xls" | "xlsx")
+        );
+        let document = root.join(&entry.name);
+        let allow_office_hash_mismatch =
+            matches!(extension, "xls" | "xlsx") && entry.text_sha256.is_some();
+        let file = checked_file(&document, 256 * 1024 * 1024, allow_office_hash_mismatch)?;
+        let office_hash_mismatch = !hash_matches(file, revision)?;
+        anyhow::ensure!(!office_hash_mismatch || allow_office_hash_mismatch);
+        let sidecar = if let Some(digest) = entry.text_sha256 {
+            anyhow::ensure!(
+                digest.len() == 64
+                    && lowercase_hex(&digest)
+                    && fs::symlink_metadata(&texts)?.is_dir()
+            );
+            let text = texts.join(format!("{id}_{revision}.md"));
+            anyhow::ensure!(hash_matches(
+                checked_file(&text, MAX_SIDECAR_BYTES, false)?,
+                &digest
+            )?);
+            let print = (u64::from_str_radix(&digest[..16], 16)? & i64::MAX as u64) as i64;
+            (Some(text), print.max(1))
+        } else {
+            (None, 0)
+        };
+        files.insert(
+            document,
+            ArchiveSnapshotFile {
+                sidecar,
+                office_hash_mismatch,
+            },
+        );
+    }
+    Ok(files)
+}
+
+#[cfg(test)]
+#[test]
+fn archive_snapshot_rejects_mismatched_revisions_and_ignores_unlisted_files() -> Result<()> {
+    use sha2::{Digest, Sha256};
+    let base = std::env::temp_dir().join(format!("app-archive-uji-{}", rand::random::<u64>()));
+    let texts = base.join(ARCHIVE_TEXT_DIR);
+    fs::create_dir_all(&texts)?;
+    let id = "1234abcd-a";
+    let other_id = "1234abcd-b";
+    let revision = hex::encode(Sha256::digest(b"uji"));
+    let name = format!("{id}_{revision}_Uji.pdf");
+    let doc = base.join(&name);
+    let text = texts.join(format!("{id}_{revision}.md"));
+    let orphan = texts.join(format!("{other_id}_{revision}.md"));
+    let manifest = base.join(".archive-snapshot.json");
+    let write_manifest =
+        |digest: Option<String>| {
+            fs::write(
+        &manifest, serde_json::json!({
+            "expectedApproved": 1,
+            "documents": [{"id": id, "revision": revision, "name": name, "textSha256": digest}]
+        }).to_string(),
+    )
+        };
+    write_manifest(Some(hex::encode(Sha256::digest(b"teks"))))?;
+    fs::write(&doc, b"uji")?;
+    fs::write(base.join(format!("{other_id}_{revision}_Uji.pdf")), b"uji")?;
+    fs::write(&orphan, b"teks")?;
+    assert!(archive_snapshot(&base).is_err());
+    fs::write(&text, b"teks")?;
+    let verified = archive_snapshot(&base)?;
+    assert_eq!(verified.len(), 1);
+    assert_eq!(verified[&doc].sidecar.0.as_ref(), Some(&text));
+    fs::write(&doc, b"abc")?;
+    assert!(archive_snapshot(&base).is_err());
+    fs::write(&doc, b"uji")?;
+    write_manifest(None)?;
+    assert_eq!(archive_snapshot(&base)?[&doc].sidecar, (None, 0));
+    fs::remove_dir_all(base)?;
+    Ok(())
+}
+
 /// Status hasil baca yang boleh diganti teks ARCHIVE: file yang isinya tidak terbaca sendiri.
 fn uses_sidecar(state: &str) -> bool {
-    !matches!(state, status::OK | status::VISION | status::PENDING)
+    !matches!(
+        state,
+        status::OK | status::VISION | status::PENDING | status::SALINAN
+    )
 }
 
 /// File di akar folder sumber berisi tanggal upload ke ARCHIVE: satu baris `<id8>\t<YYYY-MM-DD>`
@@ -1667,11 +2104,24 @@ pub(crate) fn vision_image_mime(ext: &str) -> Option<&'static str> {
 
 /// Membaca gambar atau PDF hasil scan lewat model. `None` kalau jenisnya tidak didukung,
 /// filenya terlalu besar, atau model gagal; hasil dari Xberg tetap dipakai.
+#[cfg(test)]
 async fn read_with_vision(
     db: &Db,
     path: &Path,
     ext: &str,
     size: u64,
+    respond: impl AsyncFn(serde_json::Value, serde_json::Value) -> Result<serde_json::Value>,
+) -> Option<Extracted> {
+    read_with_vision_hint(db, path, ext, size, None, respond).await
+}
+
+/// `hint`: teks ARCHIVE dokumen ini, dikirim bersama setiap halaman sebagai petunjuk.
+async fn read_with_vision_hint(
+    db: &Db,
+    path: &Path,
+    ext: &str,
+    size: u64,
+    hint: Option<&str>,
     respond: impl AsyncFn(serde_json::Value, serde_json::Value) -> Result<serde_json::Value>,
 ) -> Option<Extracted> {
     if size > scan::MAX_BYTES {
@@ -1702,7 +2152,8 @@ async fn read_with_vision(
         }
         let read = async {
             let (text, usage) =
-                scan::image_request(image?, scan::ReadMode::Transcribe, respond).await;
+                scan::image_request_with_hint(image?, scan::ReadMode::Transcribe, hint, respond)
+                    .await;
             usage::record(db, usage::INGEST_VISION, None, None, usage).await;
             let mut result: scan::Transcript = serde_json::from_str(&text?).ok()?;
             scan::deduplicate(&mut result.jenis);
@@ -2165,8 +2616,8 @@ mod tests {
 
     #[test]
     fn only_spreadsheets_get_the_new_content_version() {
-        assert_eq!(content_version("xlsx"), INDEX_VERSION + 1);
-        assert_eq!(content_version("ods"), INDEX_VERSION + 1);
+        assert_eq!(content_version("xlsx"), SHEET_VERSION);
+        assert_eq!(content_version("ods"), SHEET_VERSION);
         assert_eq!(content_version("pdf"), INDEX_VERSION);
         assert_eq!(content_version("docx"), INDEX_VERSION);
     }
@@ -2321,6 +2772,258 @@ mod tests {
         .unwrap();
         assert_eq!(archive_sidecar(&docs.join("0a1b2c3d_scan.pdf")), (None, 0));
         let _ = fs::remove_dir_all(base);
+    }
+
+    #[tokio::test]
+    async fn archive_snapshot_uses_verified_sidecar_for_rewritten_workbook() -> Result<()> {
+        use sha2::{Digest, Sha256};
+        let base =
+            std::env::temp_dir().join(format!("app-archive-office-{}", rand::random::<u64>()));
+        let mut cfg = test_config(
+            &base,
+            r#"{ type = "departemen", departments = ["Big Five"] }"#,
+        );
+        cfg.sources[0].name = "Big Five".into();
+        let docs = &cfg.sources[0].path;
+        let texts = docs.join(ARCHIVE_TEXT_DIR);
+        fs::create_dir_all(&texts)?;
+        let id = "1234abcd-a";
+        let mut workbook = rust_xlsxwriter::Workbook::new();
+        workbook
+            .add_worksheet()
+            .write_string(0, 0, "Isi sintetis buku kerja.")?;
+        let original = workbook.save_to_buffer()?;
+        let revision = hex::encode(Sha256::digest(&original));
+        let name = format!("{id}_{revision}_Uji.xlsx");
+        let document = docs.join(&name);
+        let text = texts.join(format!("{id}_{revision}.md"));
+        let sidecar = "Teks sintetis dari ARCHIVE.";
+        let digest = hex::encode(Sha256::digest(sidecar));
+        let write_manifest = |digest: Option<&str>| {
+            fs::write(
+                docs.join(".archive-snapshot.json"),
+                serde_json::json!({
+                    "expectedApproved": 1,
+                    "documents": [{"id": id, "revision": revision, "name": name, "textSha256": digest}]
+                })
+                .to_string(),
+            )
+        };
+
+        write_manifest(None)?;
+        fs::write(&document, &original)?;
+        assert!(!archive_snapshot(docs)?[&document].office_hash_mismatch);
+        workbook
+            .set_properties(&rust_xlsxwriter::DocProperties::new().set_title("Uji shared storage"));
+        fs::write(&document, workbook.save_to_buffer()?)?;
+        assert!(archive_snapshot(docs).is_err());
+        write_manifest(Some(&digest))?;
+        assert!(archive_snapshot(docs).is_err());
+        fs::write(&text, "Teks yang berubah.")?;
+        assert!(archive_snapshot(docs).is_err());
+        fs::write(&text, sidecar)?;
+        let snapshot = archive_snapshot(docs)?;
+        assert!(snapshot[&document].office_hash_mismatch);
+        assert_eq!(snapshot[&document].sidecar.0.as_ref(), Some(&text));
+        assert_eq!(run(&cfg, false, None).await?.read, 1);
+        assert_eq!(rows(&base).await[&name].0, status::ARCHIVE);
+        assert_eq!(run(&cfg, false, None).await?.read, 0);
+        fs::remove_dir_all(base)?;
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn identical_files_index_their_content_once_and_copies_follow_the_original() {
+        let base = std::env::temp_dir().join(format!("rag-hub-salinan-{}", rand::random::<u64>()));
+        let cfg = test_config(&base, r#"{ type = "umum" }"#);
+        let docs = base.join("docs");
+        fs::create_dir_all(&docs).unwrap();
+        let isi = "Torsi baut engsel kelas 150 adalah 45 Nm.";
+        fs::write(docs.join("a.txt"), isi).unwrap();
+        fs::write(docs.join("b-kembar.txt"), isi).unwrap();
+        fs::write(docs.join("d-kembar.txt"), isi).unwrap();
+        fs::write(docs.join("c-lain.txt"), "Isi lain tentang torsi.").unwrap();
+        run(&cfg, false, None).await.unwrap();
+        let found = rows(&base).await;
+        assert_eq!(found["a.txt"].0, status::OK);
+        assert_eq!(found["b-kembar.txt"].0, status::SALINAN);
+        assert_eq!(found["d-kembar.txt"].0, status::SALINAN);
+        assert_eq!(found["c-lain.txt"].0, status::OK);
+        let (a, b, c, d) = (
+            found["a.txt"].2,
+            found["b-kembar.txt"].2,
+            found["c-lain.txt"].2,
+            found["d-kembar.txt"].2,
+        );
+        let db = Db::open(&cfg.data_dir).unwrap();
+        let original_of = |id: i64| {
+            let db = &db;
+            async move {
+                db.call(move |c| {
+                    Ok(c.query_row(
+                        "SELECT salinan_dari FROM documents_v4 WHERE id = ?1",
+                        [id],
+                        |r| r.get::<_, Option<i64>>(0),
+                    )?)
+                })
+                .await
+                .unwrap()
+            }
+        };
+        assert_eq!(original_of(b).await, Some(a));
+        assert_eq!(original_of(d).await, Some(a));
+        let search = |q: &str| {
+            DocIndex::open(&cfg.data_dir)
+                .unwrap()
+                .search(q, &user("Review"), &["Uji".into()], 0, 10, false)
+                .unwrap()
+        };
+        // Isinya hanya sekali di hasil; nama salinannya tetap bisa dicari.
+        let hits = search("engsel");
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        assert_eq!(hits[0].doc_id, a);
+        let hits = search("kembar");
+        assert!(hits.iter().any(|h| h.doc_id == b && h.text.is_empty()));
+        assert_eq!(run(&cfg, false, None).await.unwrap().read, 0);
+
+        // Sidik yang ditulis sebelum baris terakhir dibaca (binary lama membaca ulang baris
+        // tanpa mengisi sidik) tidak dipakai.
+        db.call(move |conn| {
+            conn.execute(
+                "UPDATE documents_v4 SET sidik_isi = (SELECT sidik_isi FROM documents_v4 WHERE id = ?1),
+                 sidik_indexed_at = indexed_at - 1 WHERE id = ?2",
+                [a, c],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert_eq!(run(&cfg, false, None).await.unwrap().read, 0);
+        assert_eq!(rows(&base).await["c-lain.txt"].0, status::OK);
+
+        // File aslinya dihapus: satu salinan langsung dibaca ulang dan menjadi asli, salinan
+        // lainnya pindah ke file itu, semuanya di ingest yang sama.
+        fs::remove_file(docs.join("a.txt")).unwrap();
+        assert_eq!(run(&cfg, false, None).await.unwrap().read, 1);
+        let found = rows(&base).await;
+        assert!(!found.contains_key("a.txt"));
+        assert_eq!(found["b-kembar.txt"].0, status::OK);
+        assert_eq!(found["d-kembar.txt"].0, status::SALINAN);
+        assert_eq!(original_of(d).await, Some(b));
+        let hits = search("engsel");
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        assert_eq!(hits[0].doc_id, b);
+        assert!(!hits[0].text.is_empty());
+        assert_eq!(run(&cfg, false, None).await.unwrap().read, 0);
+
+        // Isi file asli berubah: salinannya dibaca ulang di ingest yang sama.
+        fs::write(docs.join("b-kembar.txt"), "Isi baru tanpa kembaran.").unwrap();
+        assert_eq!(run(&cfg, false, None).await.unwrap().read, 2);
+        let found = rows(&base).await;
+        assert_eq!(found["b-kembar.txt"].0, status::OK);
+        assert_eq!(found["d-kembar.txt"].0, status::OK);
+        assert_eq!(original_of(d).await, None);
+        let hits = search("engsel");
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        assert_eq!(hits[0].doc_id, d);
+        assert_eq!(run(&cfg, false, None).await.unwrap().read, 0);
+
+        // Isi sama di folder tahun lain: tetap diindeks supaya filter tahun menemukannya.
+        fs::create_dir_all(docs.join("2024")).unwrap();
+        fs::write(docs.join("2024").join("e.txt"), isi).unwrap();
+        assert_eq!(run(&cfg, false, None).await.unwrap().read, 1);
+        let found = rows(&base).await;
+        assert_eq!(found["2024/e.txt"].0, status::OK);
+        assert_eq!(found["d-kembar.txt"].0, status::OK);
+        drop(db);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn form_pdfs_sharing_only_template_text_use_fuller_archive_text() {
+        let base = std::env::temp_dir().join(format!("rag-hub-templat-{}", rand::random::<u64>()));
+        let cfg = test_config(&base, r#"{ type = "umum" }"#);
+        let docs = base.join("docs");
+        let archive = docs.join(ARCHIVE_TEXT_DIR);
+        fs::create_dir_all(&archive).unwrap();
+        let form =
+            minimal_pdf(&["FORMULIR INSPEKSI HARIAN produk contoh NOMOR LOT TANGGAL OPERATOR"]);
+        // Isi file berbeda, lapisan teksnya sama.
+        let variant = |n: u8| {
+            let mut pdf = form.clone();
+            pdf.extend(format!("% varian {n}\n").as_bytes());
+            pdf
+        };
+        fs::write(docs.join("a1111111_isian-satu.pdf"), variant(1)).unwrap();
+        fs::write(docs.join("b2222222_isian-dua.pdf"), variant(2)).unwrap();
+        fs::write(docs.join("d4444444_isian-tiga.pdf"), variant(3)).unwrap();
+        fs::write(
+            docs.join("c3333333_lain.pdf"),
+            minimal_pdf(&["Laporan lain tentang torsi baut engsel kelas seratus lima puluh"]),
+        )
+        .unwrap();
+        // Tanpa teks ARCHIVE: dikenali sebagai formulir, tapi tidak ada yang perlu dibaca ulang.
+        assert_eq!(run(&cfg, false, None).await.unwrap().read, 4);
+        let found = rows(&base).await;
+        assert!(found.values().all(|row| row.0 == status::OK), "{found:?}");
+
+        // Baris dari sebelum fitur ini: sidik teks dihitung dari index, tanpa membaca file.
+        let db = Db::open(&cfg.data_dir).unwrap();
+        db.call(|c| {
+            c.execute(
+                "UPDATE documents_v4 SET sidik_teks = NULL, sidik_teks_at = NULL, templat = 0",
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        drop(db);
+        fs::write(
+            archive.join("a1111111.md"),
+            "FORMULIR INSPEKSI HARIAN produk contoh NOMOR LOT 4471 TANGGAL 3 MARET OPERATOR ALEX diterima",
+        )
+        .unwrap();
+        // Teks ARCHIVE yang tidak lebih lengkap dari teks aslinya tidak dipakai.
+        fs::write(archive.join("b2222222.md"), "FORMULIR").unwrap();
+        // Bukan formulir: teks aslinya tetap dipakai walau teks ARCHIVE lebih panjang.
+        fs::write(
+            archive.join("c3333333.md"),
+            "Teks ARCHIVE yang lebih panjang untuk laporan lain tentang torsi baut engsel kelas seratus lima puluh",
+        )
+        .unwrap();
+        assert_eq!(run(&cfg, false, None).await.unwrap().read, 2);
+        let found = rows(&base).await;
+        assert_eq!(found["a1111111_isian-satu.pdf"].0, status::ARCHIVE);
+        assert_eq!(found["b2222222_isian-dua.pdf"].0, status::OK);
+        assert_eq!(found["c3333333_lain.pdf"].0, status::OK);
+        assert_eq!(found["d4444444_isian-tiga.pdf"].0, status::OK);
+        let hits = DocIndex::open(&cfg.data_dir)
+            .unwrap()
+            .search("4471", &user("Review"), &["Uji".into()], 0, 10, false)
+            .unwrap();
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        assert_eq!(hits[0].doc_id, found["a1111111_isian-satu.pdf"].2);
+        assert_eq!(run(&cfg, false, None).await.unwrap().read, 0);
+
+        // Tanda tetap walau kembarannya dihapus; teks ARCHIVE yang berubah dibaca lagi.
+        fs::remove_file(docs.join("b2222222_isian-dua.pdf")).unwrap();
+        fs::write(
+            archive.join("a1111111.md"),
+            "FORMULIR INSPEKSI HARIAN produk contoh NOMOR LOT 55821 TANGGAL 4 MARET OPERATOR SAM diterima",
+        )
+        .unwrap();
+        assert_eq!(run(&cfg, false, None).await.unwrap().read, 1);
+        assert_eq!(
+            rows(&base).await["a1111111_isian-satu.pdf"].0,
+            status::ARCHIVE
+        );
+        let hits = DocIndex::open(&cfg.data_dir)
+            .unwrap()
+            .search("55821", &user("Review"), &["Uji".into()], 0, 10, false)
+            .unwrap();
+        assert_eq!(hits.len(), 1, "{hits:?}");
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[tokio::test]
@@ -2653,6 +3356,38 @@ mod tests {
             [(1, vec![scan::Kind::Angka]), (2, vec![scan::Kind::Angka])]
         );
 
+        // PDF formulir: teks ARCHIVE ikut dikirim sebagai petunjuk setiap halaman.
+        let read = read_with_vision_hint(
+            &db,
+            &path,
+            "pdf",
+            pdf.len() as u64,
+            Some("Petunjuk ARCHIVE lot 4471"),
+            async |input, extra| {
+                let hint = &input[0]["content"][2];
+                assert_eq!(hint["type"], "input_text");
+                assert!(
+                    hint["text"]
+                        .as_str()
+                        .unwrap()
+                        .ends_with("Petunjuk ARCHIVE lot 4471")
+                );
+                assert!(
+                    extra["instructions"]
+                        .as_str()
+                        .unwrap()
+                        .contains("teks petunjuk")
+                );
+                Ok(completed(
+                    r#"{"teks":"Lot [tulisan tangan: 4471].","jenis":["angka"]}"#,
+                ))
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(read.status, status::VISION);
+        assert_eq!(read.chunks.len(), 2);
+
         let jpx = crate::image_index::pdf_with_image(128, 128, "JPXDecode", &[1, 2, 3]);
         fs::write(&path, &jpx).unwrap();
         let read = read_with_vision(&db, &path, "pdf", jpx.len() as u64, async |input, extra| {
@@ -2872,7 +3607,12 @@ visibility = {visibility}
         let new_name = "baru.xls";
         let good = crate::attachments::xls_fixture(3, 2);
         fs::write(docs.join(old_name), &good).unwrap();
-        fs::write(docs.join(archive_name), &good).unwrap();
+        // Isi berbeda, supaya tidak menjadi salinan satu sama lain.
+        fs::write(
+            docs.join(archive_name),
+            crate::attachments::xls_fixture(3, 3),
+        )
+        .unwrap();
         run(&cfg, false, None).await.unwrap();
         let initial = rows(&base).await;
         assert_eq!(initial[old_name].0, status::OK);

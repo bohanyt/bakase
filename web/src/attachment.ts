@@ -84,3 +84,9 @@ export function pastedName(name: string, type: string, now: Date): string {
   const time = `${pad(now.getHours())}.${pad(now.getMinutes())}.${pad(now.getSeconds())}`;
   return `Tangkapan layar ${date} ${time}.${ext}`;
 }
+
+/** Teks status chip lampiran selama diunggah: persen yang sudah terkirim, lalu "Memeriksa isi file…"
+ * setelah semua byte sampai dan server sedang membaca isinya (file Excel besar bisa beberapa detik). */
+export function uploadText(progress: number, size: string): string {
+  return progress >= 1 ? "Memeriksa isi file…" : `Mengunggah ${Math.floor(progress * 100)}% · ${size}`;
+}

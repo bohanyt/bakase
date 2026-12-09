@@ -257,3 +257,31 @@ fn a_huge_shared_formula_index_only_kills_the_worker() {
     let summary = read("xlsx", &xlsx(sheet, None));
     assert!(summary["rejected"].is_string(), "{summary}");
 }
+
+#[cfg(windows)]
+#[tokio::test]
+async fn tool_dies_when_its_job_handle_closes() {
+    use std::time::Duration;
+    // `pause` menunggu stdin yang tetap terbuka, jadi proses hanya berhenti kalau dimatikan.
+    let mut child = tokio::process::Command::new("cmd.exe")
+        .args(["/d", "/c", "pause"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    let _stdin = child.stdin.take().unwrap();
+    let job = worker_job::WorkerJob::mati_bersama(&child).unwrap();
+    assert!(
+        tokio::time::timeout(Duration::from_millis(500), child.wait())
+            .await
+            .is_err()
+    );
+    drop(job);
+    // Kode keluarnya ditentukan Windows; yang penting proses tidak lagi menunggu stdin.
+    tokio::time::timeout(Duration::from_secs(10), child.wait())
+        .await
+        .expect("proses ikut mati saat job ditutup")
+        .unwrap();
+}

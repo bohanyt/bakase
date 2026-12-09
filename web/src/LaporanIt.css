@@ -1,0 +1,621 @@
+.app-card-open {
+  width: 100%;
+  height: 100%;
+  text-align: left;
+}
+
+.app-card-open:hover {
+  background: var(--side);
+}
+
+.page.laporan-it {
+  max-width: 860px;
+}
+
+.laporan-kembali,
+.laporan-tautan {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: var(--fg);
+  cursor: pointer;
+  font-size: 0.87rem;
+}
+
+.laporan-kembali {
+  display: inline-flex;
+  gap: 6px;
+  align-items: center;
+  margin-bottom: 12px;
+}
+
+.laporan-tautan,
+.laporan-kembali:hover,
+.laporan-it a {
+  color: var(--fg);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
+.laporan-layar,
+.laporan-sambungan {
+  border: 1px solid var(--line);
+  border-radius: 14px;
+  background: var(--bg);
+  overflow: hidden;
+}
+
+.laporan-kepala,
+.laporan-isi,
+.laporan-daftar,
+.laporan-bawah {
+  padding: 14px 16px;
+}
+
+.laporan-kepala {
+  border-bottom: 1px solid var(--line);
+}
+
+.laporan-it .laporan-kepala h2 {
+  margin: 0 0 4px;
+  font-size: 1.2rem;
+  overflow-wrap: anywhere;
+}
+
+/* Judul halaman dengan status GLPI di kanan; pindah ke bawah judul kalau panel sempit. */
+.laporan-judul {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 4px 12px;
+}
+
+.laporan-it .laporan-judul h2 {
+  margin: 0;
+}
+
+.laporan-status-glpi strong {
+  color: var(--fg);
+}
+
+.laporan-isi > .laporan-glpi:first-child {
+  margin-top: 0;
+  margin-bottom: 12px;
+}
+
+.laporan-it h3 {
+  margin: 0 0 8px;
+  font-size: 0.93rem;
+}
+
+.laporan-meta {
+  margin: 0;
+  color: var(--muted);
+  font-size: 0.87rem;
+  line-height: 1.5;
+  overflow-wrap: anywhere;
+}
+
+.laporan-tombol {
+  padding: 6px 11px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  color: var(--fg);
+  background: var(--bg);
+  font-size: 0.87rem;
+  white-space: nowrap;
+  cursor: pointer;
+}
+
+.laporan-tombol:not(:disabled):hover {
+  background: var(--hover);
+}
+
+.laporan-tombol.utama {
+  background: var(--send-bg);
+  border-color: var(--send-bg);
+  color: var(--send-fg);
+  font-weight: 600;
+}
+
+.laporan-tombol.utama:not(:disabled):hover {
+  background: color-mix(in srgb, var(--send-bg) 85%, var(--send-fg));
+}
+
+.laporan-it button:disabled {
+  opacity: 0.55;
+  cursor: default;
+}
+
+.laporan-drop {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 4px;
+  padding: 16px;
+  width: 100%;
+  border: 1px dashed var(--composer-line);
+  border-radius: 12px;
+  color: var(--muted);
+  background: var(--bg);
+  font-size: 0.87rem;
+  overflow-wrap: anywhere;
+  cursor: pointer;
+}
+
+.laporan-drop:hover,
+.laporan-drop.seret {
+  background: var(--side);
+  border-color: var(--fg);
+}
+
+.laporan-drop strong {
+  color: var(--fg);
+  font-size: 0.93rem;
+}
+
+.laporan-chip {
+  margin-top: 4px;
+  padding: 2px 8px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  font-size: 0.8rem;
+}
+
+.laporan-baris {
+  display: flex;
+  gap: 8px;
+}
+
+.laporan-unggah .laporan-baris,
+.laporan-unggah p {
+  margin-top: 10px;
+}
+
+.laporan-baris input {
+  min-width: 0;
+  flex: 1;
+  padding: 6px 8px;
+  border: 1px solid var(--composer-line);
+  border-radius: 8px;
+  background: var(--bg);
+  color: var(--fg);
+  font: inherit;
+  font-size: 0.87rem;
+}
+
+.laporan-glpi,
+.laporan-sambungan > .laporan-tautan {
+  margin-top: 12px;
+}
+
+.laporan-sambungan {
+  padding: 12px;
+}
+
+.laporan-glpi > p + section {
+  margin-top: 8px;
+}
+
+.laporan-sambungan .laporan-baris {
+  margin-top: 8px;
+}
+
+.laporan-tutorial {
+  padding: 9px 12px;
+  margin-top: 12px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  font-size: 0.87rem;
+  line-height: 1.5;
+}
+
+.laporan-tutorial summary {
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.laporan-tutorial ol {
+  padding-left: 22px;
+  margin: 8px 0;
+}
+
+.laporan-tutorial li + li {
+  margin-top: 4px;
+}
+
+.laporan-contoh {
+  width: fit-content;
+  max-width: 100%;
+  margin: 6px 0;
+  padding: 5px 9px;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: var(--side);
+}
+
+.laporan-contoh > div {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  padding: 3px 0;
+}
+
+.laporan-contoh strong {
+  padding: 0 4px;
+  border: 1px solid var(--fg);
+  border-radius: 4px;
+}
+
+.laporan-contoh-simpan {
+  padding: 1px 8px;
+  border: 1px solid var(--composer-line);
+  border-radius: 5px;
+}
+
+.laporan-daftar {
+  padding-top: 0;
+}
+
+.laporan-jobs,
+.laporan-kartu-list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.laporan-jobs > li {
+  display: grid;
+  grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr) auto;
+  align-items: center;
+  gap: 8px 14px;
+  padding: 9px 0;
+  border-top: 1px solid var(--line);
+  overflow-wrap: anywhere;
+}
+
+.laporan-jobs progress {
+  appearance: none;
+  display: block;
+  width: min(100%, 160px);
+  height: 4px;
+  margin-top: 4px;
+  border: 0;
+  border-radius: 2px;
+  background: var(--bubble);
+  color: var(--muted);
+  overflow: hidden;
+}
+
+.laporan-jobs progress::-webkit-progress-bar { background: var(--bubble); }
+.laporan-jobs progress::-webkit-progress-value { background: var(--muted); }
+.laporan-jobs progress::-moz-progress-bar { background: var(--muted); }
+
+.laporan-ragu { color: var(--warn); font-weight: 600; }
+.laporan-gagal { color: var(--chart); font-weight: 600; }
+
+.laporan-nama {
+  display: grid;
+  gap: 6px;
+  margin: 0 0 10px;
+  padding: 0;
+  border: 0;
+}
+
+.laporan-nama legend {
+  margin-bottom: 8px;
+  font-weight: 600;
+}
+
+.laporan-nama label {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  overflow-wrap: anywhere;
+}
+
+.laporan-nama input,
+.laporan-kartu-aksi input {
+  accent-color: var(--send-bg);
+}
+
+.laporan-it .laporan-tab {
+  gap: 16px;
+  padding: 0 16px;
+  border-bottom: 1px solid var(--line);
+}
+
+.laporan-tab.search-tabs button {
+  padding: 7px 0;
+  border-bottom: 2px solid transparent;
+  border-radius: 0;
+}
+
+.laporan-tab.search-tabs button[aria-pressed="true"] {
+  color: var(--fg);
+  font-weight: 600;
+  border-bottom-color: var(--fg);
+}
+
+.laporan-kartu-list {
+  display: grid;
+  gap: 8px;
+}
+
+.laporan-kartu {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 10px 12px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+}
+
+.laporan-kartu img {
+  width: 88px;
+  height: 64px;
+  border-radius: 6px;
+  background: var(--bubble);
+  object-fit: contain;
+}
+
+.laporan-kartu-teks {
+  display: grid;
+  flex: 1;
+  min-width: 0;
+  gap: 3px;
+  overflow-wrap: anywhere;
+}
+
+.laporan-kartu-aksi {
+  display: grid;
+  gap: 6px;
+  font-size: 0.87rem;
+}
+
+.laporan-kartu-aksi label {
+  white-space: nowrap;
+}
+
+.laporan-bawah,
+.laporan-aksi {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
+.laporan-bawah {
+  justify-content: space-between;
+  flex-wrap: wrap;
+  border-top: 1px solid var(--line);
+}
+
+.laporan-bawah .laporan-meta + button {
+  margin-top: 4px;
+}
+
+.laporan-bawah .laporan-aksi {
+  margin-left: auto;
+}
+
+.laporan-chips {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 6px;
+}
+
+.laporan-inti {
+  border-bottom: 1px solid var(--line);
+}
+
+.laporan-inti ul {
+  margin: 0;
+  padding-left: 20px;
+  font-size: 0.93rem;
+  line-height: 1.55;
+}
+
+.laporan-audio {
+  display: block;
+  width: 100%;
+  height: 34px;
+  margin-bottom: 10px;
+}
+
+.laporan-putar {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 1px 7px;
+  border: 1px solid var(--line);
+  border-radius: 999px;
+  background: var(--bg);
+  color: var(--fg);
+  font-size: 0.8rem;
+  cursor: pointer;
+}
+
+.laporan-putar:hover {
+  background: var(--hover);
+}
+
+.laporan-catatan {
+  margin-top: 10px;
+}
+
+.laporan-unduh {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 14px;
+  font-size: 0.87rem;
+}
+
+@container (max-width: 490px) {
+  .laporan-jobs > li {
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+
+  .laporan-jobs > li > .laporan-meta {
+    grid-column: 1;
+    grid-row: 2;
+  }
+
+  .laporan-jobs > li > .laporan-aksi {
+    grid-column: 2;
+    grid-row: 1 / 3;
+    flex-wrap: wrap;
+    justify-content: flex-end;
+  }
+
+  .laporan-kartu {
+    flex-wrap: wrap;
+  }
+
+  .laporan-kartu-aksi {
+    flex-basis: 100%;
+    justify-items: end;
+  }
+}
+
+.laporan-mulai {
+  display: grid;
+  gap: 4px;
+  margin-top: 10px;
+  font-size: 0.87rem;
+}
+
+.laporan-mulai input {
+  width: fit-content;
+  padding: 5px 8px;
+  border: 1px solid var(--composer-line);
+  border-radius: 8px;
+  background: var(--bg);
+  color: var(--fg);
+  font: inherit;
+}
+
+.laporan-wa {
+  display: grid;
+  gap: 10px;
+  padding: 12px;
+  margin-bottom: 12px;
+  border: 1px solid var(--line);
+  border-radius: 12px;
+}
+
+.laporan-wa-kepala {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 8px;
+}
+
+.laporan-wa-rentang {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.laporan-wa-rentang input {
+  padding: 5px 8px;
+  border: 1px solid var(--composer-line);
+  border-radius: 8px;
+  background: var(--bg);
+  color: var(--fg);
+  font: inherit;
+}
+
+.laporan-wa-chip {
+  padding: 4px 10px;
+  border: 1px solid var(--composer-line);
+  border-radius: 999px;
+  background: var(--bg);
+  color: var(--fg);
+  font: inherit;
+  font-size: 0.82rem;
+  cursor: pointer;
+}
+
+.laporan-wa-chip[aria-pressed="true"] {
+  border-color: var(--fg);
+  background: var(--fg);
+  color: var(--bg);
+  font-weight: 600;
+}
+
+.laporan-wa-daftar {
+  display: grid;
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  overflow: hidden;
+}
+
+.laporan-wa-kelompok {
+  margin: 0;
+  padding: 6px 10px;
+  border-top: 1px solid var(--line);
+  background: var(--surface, rgba(127, 127, 127, 0.08));
+  color: var(--muted);
+  font-size: 0.8rem;
+}
+
+.laporan-wa-kelompok:first-child {
+  border-top: 0;
+}
+
+.laporan-wa-chat {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  padding: 7px 10px;
+  border-top: 1px solid var(--line);
+  font-size: 0.88rem;
+  cursor: pointer;
+}
+
+.laporan-wa-nama {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.laporan-wa-bawah {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+}
+
+.laporan-wa-bawah p {
+  flex: 1;
+  min-width: 200px;
+  margin: 0;
+}
+
+.laporan-wa-progres {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  font-size: 0.88rem;
+}
+
+.laporan-wa-hasil {
+  display: grid;
+  gap: 4px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.laporan-wa-hasil li {
+  display: flex;
+  gap: 8px;
+  font-size: 0.86rem;
+}

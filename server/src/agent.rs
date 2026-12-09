@@ -131,7 +131,7 @@ pub struct Outcome {
     pub files: Vec<FileRef>,
     /// Potongan dokumen yang dikutip jawaban.
     pub sources: Vec<SourceRef>,
-    metadata_docs: Vec<i64>,
+    metadata_docs: Vec<(i64, String)>,
     /// Alasan berhenti di tengah jalan, untuk log. Tidak memuat instruksi atau isi chat.
     pub error: Option<String>,
     /// Token yang dipakai semua permintaan ke model di giliran ini.
@@ -283,7 +283,7 @@ pub async fn run(
     let mut out = Outcome::default();
     if let Err(reason) = run_turn(llm, system, history, ctx, events, page, (&mut out, trace)).await
     {
-        trace.end(if reason == CLOSED {
+        trace.end(if matches!(reason.as_str(), CLOSED | ACCESS_CHANGED) {
             Status::Stopped
         } else {
             Status::Failed
@@ -317,8 +317,15 @@ pub async fn run(
     let (answer, sources) = renumber_parsed(&out.answer, std::mem::take(&mut out.sources), parsed);
     out.sources = sources;
     trace.citations(&cited, &out.sources);
-    for doc_id in std::mem::take(&mut out.metadata_docs) {
-        remember_document(&mut out.sources, doc_id);
+    for (doc_id, area) in std::mem::take(&mut out.metadata_docs) {
+        remember_document(&mut out.sources, doc_id, area);
+    }
+    if !ctx.files.areas().is_empty() && ctx.files.recheck().await.is_err() {
+        out.error = Some(ACCESS_CHANGED.into());
+        return out;
+    }
+    if out.error.as_deref() == Some(ACCESS_CHANGED) {
+        return out;
     }
     if answer != out.answer {
         out.answer = answer;
@@ -745,6 +752,7 @@ async fn run_turn(
     let mut citations = StreamCitations::default();
     let deadline = Instant::now() + TURN_LIMIT;
     for step in 0..MAX_STEPS {
+        recheck_protected(ctx).await?;
         let last = step + 1 == MAX_STEPS;
         let page_available = page.as_ref().is_some_and(page::Turn::available);
         let table_available = page.as_ref().is_some_and(page::Turn::table_available);
@@ -796,6 +804,7 @@ async fn run_turn(
             match event["type"].as_str().unwrap_or("") {
                 // Penolakan dari model diperlakukan seperti teks jawaban biasa.
                 "response.output_text.delta" | "response.refusal.delta" => {
+                    recheck_protected(ctx).await?;
                     let mut delta = event["delta"].as_str().unwrap_or("").to_string();
                     trace.delta("model_text", None, &delta);
                     // Teks sesudah tool dipisah satu paragraf dari teks sebelumnya.
@@ -823,6 +832,7 @@ async fn run_turn(
                     send(events, Event::Reasoning("\n\n".into())).await?;
                 }
                 "response.reasoning_summary_text.delta" => {
+                    recheck_protected(ctx).await?;
                     let delta = event["delta"].as_str().unwrap_or("").to_string();
                     reasoning_started = true;
                     out.reasoning.push_str(&delta);
@@ -887,6 +897,7 @@ async fn run_turn(
             if events.is_closed() {
                 return Err(CLOSED.into());
             }
+            recheck_protected(ctx).await?;
             if let Some(docs) = &ctx.docs {
                 docs.recheck(&call.name).await?;
             }
@@ -915,6 +926,12 @@ async fn run_turn(
                 _ => run_tool(&call, ctx, budget, &mut out.sources).await,
             };
             let new_sources = &out.sources[first_source..];
+            if let Some(access) = ctx.files.access() {
+                let mut areas = access.areas.lock().unwrap();
+                areas.extend(new_sources.iter().map(|source| source.source.clone()));
+                areas.extend(result.metadata_docs.iter().map(|(_, area)| area.clone()));
+            }
+            recheck_protected(ctx).await?;
             for image in new_sources.iter().filter(|source| source.image.is_some()) {
                 trace.image(image);
             }
@@ -963,6 +980,17 @@ async fn run_turn(
                 json!({ "type": "function_call_output", "call_id": call.id, "output": output }),
             );
         }
+    }
+    Ok(())
+}
+
+async fn recheck_protected(ctx: &ToolContext) -> Result<(), String> {
+    if ctx
+        .files
+        .access()
+        .is_some_and(|access| !access.areas.lock().unwrap().is_empty())
+    {
+        ctx.files.recheck().await?;
     }
     Ok(())
 }
@@ -1119,7 +1147,7 @@ pub(crate) struct ToolResult {
     pub(crate) label: String,
     pub(crate) ok: bool,
     pub(crate) file: Option<FileRef>,
-    pub(crate) metadata_docs: Vec<i64>,
+    pub(crate) metadata_docs: Vec<(i64, String)>,
 }
 
 impl ToolResult {
@@ -1624,6 +1652,15 @@ async fn list_documents(call: &ToolCall, ctx: &ToolContext, budget: usize) -> To
             return ToolResult::failed("Daftar dokumen sedang bermasalah.".into(), FAILED);
         }
     };
+    // Jumlah mencakup semua hasil yang cocok, termasuk sumber di luar halaman ini.
+    if let Some(access) = ctx.files.access() {
+        access.areas.lock().unwrap().extend(
+            page.sources
+                .iter()
+                .filter(|area| source.as_ref().is_none_or(|name| name == &area.name))
+                .map(|area| area.name.clone()),
+        );
+    }
     let mut metadata_docs = Vec::new();
     let mut output = format_list(&query, source.as_deref(), &page, max, &mut metadata_docs);
     if page.total == 0 {
@@ -1658,6 +1695,7 @@ fn status_words(state: &str) -> &'static str {
         status::UNSUPPORTED => "jenis file tidak didukung",
         status::TOO_BIG => "terlalu besar untuk dibaca",
         status::EMPTY => "File kosong (tidak ada teks)",
+        status::SALINAN => "salinan file lain; isinya sama persis dan dicari lewat file aslinya",
         _ => "sedang dibaca",
     }
 }
@@ -1668,7 +1706,7 @@ fn format_list(
     source: Option<&str>,
     page: &documents::ListPage,
     max: usize,
-    metadata_docs: &mut Vec<i64>,
+    metadata_docs: &mut Vec<(i64, String)>,
 ) -> String {
     let filter = match (query.is_empty(), source) {
         (true, None) => "Semua file".to_string(),
@@ -1706,7 +1744,7 @@ fn format_list(
             break;
         }
         out.push_str(&entry);
-        metadata_docs.push(d.id);
+        metadata_docs.push((d.id, d.source.clone()));
         shown += 1;
     }
     if shown < page.total {
@@ -1784,13 +1822,13 @@ Catatan akses: user ini hanya bisa membaca sumber {}. Dokumen di {hidden} sumber
 }
 
 /// Hasil pencarian untuk model, setiap potongan dengan nomor sitasi. Potongan yang sama
-/// dalam satu giliran memakai nomor yang sama.
+/// dalam satu giliran merujuk kembali ke isi yang sudah dikirim.
 fn format_hits(
     query: &str,
     hits: Vec<(Hit, DocumentRow)>,
     sources: &mut Vec<SourceRef>,
     max: usize,
-    metadata_docs: &mut Vec<i64>,
+    metadata_docs: &mut Vec<(i64, String)>,
     mut trace: Option<&mut turn_trace::Turn>,
     scan_labels: &std::collections::HashMap<i64, crate::scan::PageLabels>,
 ) -> (String, usize) {
@@ -1814,6 +1852,8 @@ fn format_hits(
             let status = status_words(&doc.status);
             let description = if doc.status == crate::ingest::status::EMPTY {
                 status.to_string()
+            } else if doc.status == crate::ingest::status::SALINAN {
+                "Salinan file lain dengan isi sama persis; isinya muncul di hasil pencarian atas nama file aslinya. Cari dengan kata kunci isinya untuk menemukan file itu".to_string()
             } else {
                 format!(
                     "Isi belum terbaca ({})",
@@ -1828,6 +1868,8 @@ fn format_hits(
             };
             let instruction = if excel {
                 "Pakai sitasi ini di hitung_xlsx untuk memeriksa workbook."
+            } else if doc.status == crate::ingest::status::SALINAN {
+                "Jangan menebak isinya."
             } else {
                 "Sampaikan ini kepada user dan jangan menebak isinya."
             };
@@ -1839,7 +1881,7 @@ fn format_hits(
                 break;
             }
             out.push_str(&entry);
-            metadata_docs.push(doc.id);
+            metadata_docs.push((doc.id, doc.source.clone()));
             shown += 1;
             if excel {
                 if let Some(trace) = trace.as_deref_mut() {
@@ -1863,9 +1905,13 @@ fn format_hits(
         };
         let handwriting = crate::scan::handwriting(&doc, scan_labels.get(&doc.id), hit.page);
         let scan_note = crate::scan::note(scan, handwriting.as_ref());
-        let scan_rev = crate::scan::revision(&doc);
+        let text = if existing.is_some() {
+            "(Lihat isi pada hasil sebelumnya.)"
+        } else {
+            &hit.text
+        };
         let entry = format!(
-            "\n[{n}] {} ({}{folder}{place}, {}, {}{scan_note})\n{}\n",
+            "\n[{n}] {} ({}{folder}{place}, {}, {}{scan_note})\n{text}\n",
             doc.title,
             doc.source,
             doc.kind,
@@ -1873,20 +1919,20 @@ fn format_hits(
                 doc.doc_date.as_deref(),
                 doc.doc_date_from.as_deref(),
                 doc.modified
-            ),
-            hit.text
+            )
         );
         if out.len() + entry.len() > max {
             break;
         }
         has_citations = true;
         out.push_str(&entry);
-        if let Some(trace) = trace.as_deref_mut() {
-            trace.excerpt(n, &hit, &doc);
-        }
         shown += 1;
         if existing.is_none() {
+            if let Some(trace) = trace.as_deref_mut() {
+                trace.excerpt(n, &hit, &doc);
+            }
             let sheet = sheet_name(&doc.kind, &hit.text);
+            let scan_rev = crate::scan::revision(&doc);
             let mut source = document_source(doc, n, hit.chunk_id, hit.page, sheet);
             source.scan = scan;
             source.handwriting = handwriting;
@@ -1948,7 +1994,7 @@ fn sheet_name(kind: &str, text: &str) -> Option<String> {
     .then_some(name)
 }
 
-fn remember_document(sources: &mut Vec<SourceRef>, doc_id: i64) {
+fn remember_document(sources: &mut Vec<SourceRef>, doc_id: i64, source: String) {
     if sources
         .iter()
         .any(|s| s.doc_id == doc_id && s.image.is_none())
@@ -1961,7 +2007,7 @@ fn remember_document(sources: &mut Vec<SourceRef>, doc_id: i64) {
         doc_id,
         title: String::new(),
         display_title: String::new(),
-        source: String::new(),
+        source,
         kind: String::new(),
         page: None,
         scan: false,
@@ -2050,6 +2096,8 @@ async fn calculate_xlsx(
                             && crate::search::doc_of_chunk(chunk) == Some(source.doc_id)
                     })
                     .ok_or(documents::NOT_FOUND)?;
+                // Antrean slot Excel bisa lama: periksa sesi lagi tepat sebelum membaca dokumen.
+                docs.recheck("hitung_xlsx").await?;
                 let (doc, bytes) = documents::excel_snapshot(
                     &docs.db,
                     &docs.index,
@@ -2132,11 +2180,13 @@ async fn save_calculation(store: &FileStore, name: &str, source: &str, output: &
         .filter_map(|row| row.as_array().cloned())
         .collect();
     if rows.is_empty() {
-        return ToolResult::failed(
+        let mut message =
             "SQL tidak menghasilkan baris, jadi tidak ada yang disimpan. Periksa saringannya."
-                .into(),
-            FAILED,
-        );
+                .to_owned();
+        if let Some(values) = output.get("nilai_kolom") {
+            message.push_str(&format!(" nilai_kolom: {values}"));
+        }
+        return ToolResult::failed(message, FAILED);
     }
     let columns = titles
         .iter()
@@ -2194,7 +2244,7 @@ fn saved_format<'a>(values: impl Iterator<Item = &'a Value>) -> Option<&'static 
         let this = match value {
             Value::Null => continue,
             Value::Number(_) => "angka",
-            Value::String(text) if is_iso_date(text) => "tanggal",
+            Value::String(text) if crate::docdate::iso_date(text).is_some() => "tanggal",
             _ => return Some("teks"),
         };
         match kind {
@@ -2208,15 +2258,6 @@ fn saved_format<'a>(values: impl Iterator<Item = &'a Value>) -> Option<&'static 
         Some("tanggal") => Some("tanggal"),
         _ => Some("teks"),
     }
-}
-
-fn is_iso_date(text: &str) -> bool {
-    let bytes = text.as_bytes();
-    bytes.len() == 10
-        && bytes.iter().enumerate().all(|(i, b)| match i {
-            4 | 7 => *b == b'-',
-            _ => b.is_ascii_digit(),
-        })
 }
 
 fn cite_calculation(

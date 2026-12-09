@@ -16,7 +16,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 use windows_service::service::{
-    ServiceAccess, ServiceAction, ServiceActionType, ServiceControl, ServiceControlAccept,
+    Service, ServiceAccess, ServiceAction, ServiceActionType, ServiceControl, ServiceControlAccept,
     ServiceErrorControl, ServiceExitCode, ServiceFailureActions, ServiceFailureResetPeriod,
     ServiceInfo, ServiceStartType, ServiceState, ServiceStatus, ServiceType,
 };
@@ -25,6 +25,14 @@ use windows_service::service_control_handler::{
 };
 use windows_service::service_dispatcher;
 use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
+use windows_sys::Win32::Foundation::{
+    ERROR_SERVICE_CANNOT_ACCEPT_CTRL, ERROR_SERVICE_DOES_NOT_EXIST, ERROR_SERVICE_NOT_ACTIVE,
+};
+use windows_sys::Win32::System::Services::{
+    QueryServiceConfig2W, QueryServiceStatusEx, SC_STATUS_PROCESS_INFO,
+    SERVICE_CONFIG_DELAYED_AUTO_START_INFO, SERVICE_DELAYED_AUTO_START_INFO,
+    SERVICE_STATUS_PROCESS, SERVICE_STOPPED,
+};
 
 /// Nama service bawaan kalau `--nama` tidak diisi.
 pub const DEFAULT_NAME: &str = "APPHub";
@@ -91,7 +99,7 @@ pub fn install(config: &Path, account: Option<&str>, name: &str) -> Result<()> {
         None::<&str>,
         ServiceManagerAccess::CONNECT | ServiceManagerAccess::CREATE_SERVICE,
     )
-    .context("tidak bisa membuka Service Manager; jalankan PowerShell sebagai Administrator")?;
+    .context("tidak bisa membuka Service Manager; jalankan sebagai Administrator")?;
     let info = ServiceInfo {
         name: name.into(),
         display_name: display_name(name).into(),
@@ -166,28 +174,147 @@ pub fn install(config: &Path, account: Option<&str>, name: &str) -> Result<()> {
     Ok(())
 }
 
-pub fn uninstall(name: &str) -> Result<()> {
-    check_name(name)?;
+pub fn open_local(name: &str, access: ServiceAccess) -> Result<Option<Service>> {
     let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)
-        .context("tidak bisa membuka Service Manager; jalankan PowerShell sebagai Administrator")?;
-    let service = manager
-        .open_service(
-            name,
-            ServiceAccess::QUERY_STATUS | ServiceAccess::STOP | ServiceAccess::DELETE,
-        )
-        .with_context(|| format!("service {name} tidak ditemukan"))?;
-    if service.query_status()?.current_state != ServiceState::Stopped {
-        service.stop()?;
-        // Jawaban yang masih mengalir ditunggu sampai batas `shutdown_grace_secs` service itu.
-        let deadline = Instant::now() + Duration::from_secs(300);
-        while service.query_status()?.current_state != ServiceState::Stopped {
-            anyhow::ensure!(
-                Instant::now() < deadline,
-                "service belum berhenti setelah 5 menit"
-            );
-            std::thread::sleep(Duration::from_millis(500));
+        .context("tidak bisa membuka Service Manager; jalankan sebagai Administrator")?;
+    match manager.open_service(name, access) {
+        Ok(service) => Ok(Some(service)),
+        Err(error) if has_winapi_code(&error, ERROR_SERVICE_DOES_NOT_EXIST) => Ok(None),
+        Err(error) => Err(error).with_context(|| format!("gagal membuka service {name}")),
+    }
+}
+
+fn has_winapi_code(error: &windows_service::Error, code: u32) -> bool {
+    matches!(error, windows_service::Error::Winapi(error) if error.raw_os_error() == Some(code as i32))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum SlotStartType {
+    DelayedAuto,
+    Auto,
+    Demand,
+    Disabled,
+}
+
+impl SlotStartType {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::DelayedAuto => "delayed-auto",
+            Self::Auto => "auto",
+            Self::Demand => "demand",
+            Self::Disabled => "disabled",
         }
     }
+}
+
+pub fn slot_start_type(service: &Service) -> Result<SlotStartType> {
+    match service.query_config()?.start_type {
+        ServiceStartType::OnDemand => Ok(SlotStartType::Demand),
+        ServiceStartType::Disabled => Ok(SlotStartType::Disabled),
+        ServiceStartType::AutoStart => {
+            let mut config = SERVICE_DELAYED_AUTO_START_INFO::default();
+            let mut needed = 0;
+            // SAFETY: handle service terbuka dan buffer bertipe sesuai level info.
+            let ok = unsafe {
+                QueryServiceConfig2W(
+                    service.raw_handle(),
+                    SERVICE_CONFIG_DELAYED_AUTO_START_INFO,
+                    (&mut config as *mut SERVICE_DELAYED_AUTO_START_INFO).cast(),
+                    std::mem::size_of::<SERVICE_DELAYED_AUTO_START_INFO>() as u32,
+                    &mut needed,
+                )
+            };
+            if ok == 0 {
+                return Err(std::io::Error::last_os_error()).context("gagal membaca delayed-auto");
+            }
+            Ok(if config.fDelayedAutostart != 0 {
+                SlotStartType::DelayedAuto
+            } else {
+                SlotStartType::Auto
+            })
+        }
+        mode => anyhow::bail!("startup service slot tidak didukung ({mode:?})"),
+    }
+}
+
+pub fn set_slot_start_type(name: &str, start_type: SlotStartType) -> Result<()> {
+    let mode = start_type.as_str();
+    let output = std::process::Command::new("sc.exe")
+        .args(["config", name, "start=", mode])
+        .output()
+        .context("gagal menjalankan sc.exe")?;
+    anyhow::ensure!(
+        output.status.success(),
+        "gagal mengatur startup {name} ({mode}, {})",
+        output.status
+    );
+    Ok(())
+}
+
+fn request_stop(service: &Service) -> Result<bool> {
+    match service.stop() {
+        Ok(_) => Ok(true),
+        Err(error) if has_winapi_code(&error, ERROR_SERVICE_NOT_ACTIVE) => Ok(false),
+        Err(error) if has_winapi_code(&error, ERROR_SERVICE_CANNOT_ACCEPT_CTRL) => {
+            match service.query_status()?.current_state {
+                ServiceState::Stopped | ServiceState::StartPending | ServiceState::StopPending => {
+                    Ok(false)
+                }
+                _ => Err(error.into()),
+            }
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
+pub fn slot_pid(service: &Service) -> Result<Option<u32>> {
+    let mut status = SERVICE_STATUS_PROCESS::default();
+    let mut needed = 0;
+    // SAFETY: buffer status bisa ditulis dan service handle masih terbuka.
+    let ok = unsafe {
+        QueryServiceStatusEx(
+            service.raw_handle(),
+            SC_STATUS_PROCESS_INFO,
+            (&mut status as *mut SERVICE_STATUS_PROCESS).cast(),
+            std::mem::size_of::<SERVICE_STATUS_PROCESS>() as u32,
+            &mut needed,
+        )
+    };
+    if ok == 0 {
+        return Err(std::io::Error::last_os_error()).context("gagal membaca PID service");
+    }
+    Ok((status.dwServiceType == ServiceType::OWN_PROCESS.bits()
+        && status.dwCurrentState != SERVICE_STOPPED
+        && status.dwProcessId != 0)
+        .then_some(status.dwProcessId))
+}
+
+pub fn stop_and_wait(service: &Service, timeout: Option<Duration>) -> Result<()> {
+    let deadline = timeout.map(|timeout| Instant::now() + timeout);
+    let mut stop_sent = false;
+    loop {
+        match service.query_status()?.current_state {
+            ServiceState::Stopped => return Ok(()),
+            ServiceState::StartPending | ServiceState::StopPending => {}
+            _ if !stop_sent => stop_sent = request_stop(service)?,
+            _ => {}
+        }
+        anyhow::ensure!(
+            deadline.is_none_or(|deadline| Instant::now() < deadline),
+            "service belum berhenti setelah 5 menit"
+        );
+        std::thread::sleep(Duration::from_millis(500));
+    }
+}
+
+pub fn uninstall(name: &str) -> Result<()> {
+    check_name(name)?;
+    let service = open_local(
+        name,
+        ServiceAccess::QUERY_STATUS | ServiceAccess::STOP | ServiceAccess::DELETE,
+    )?
+    .with_context(|| format!("service {name} tidak ditemukan"))?;
+    stop_and_wait(&service, Some(Duration::from_secs(300)))?;
     service.delete()?;
     println!("Service {name} dihentikan dan dihapus.");
     Ok(())

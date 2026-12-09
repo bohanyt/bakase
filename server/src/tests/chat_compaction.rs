@@ -29,8 +29,8 @@ async fn history_acl_200_turns_stay_fast() {
                 "n": 1, "chunk_id": format!("uji-{doc}"), "doc_id": doc, "title": "Uji",
                 "source":"Review", "kind":"txt", "page":null,
             }]).to_string();
-            tx.execute("INSERT INTO messages (conversation_id, role, content, created_at) VALUES (?1, 'user', 'Siapkan uji', 0)", [&seed_id])?;
-            tx.execute("INSERT INTO messages (conversation_id, role, content, created_at, sources) VALUES (?1, 'assistant', 'Siap [1]', 0, ?2)", rusqlite::params![seed_id, sources])?;
+            tx.execute("INSERT INTO messages (conversation_id, role, content, created_at, source_areas) VALUES (?1, 'user', 'Siapkan uji', 0, '[]')", [&seed_id])?;
+            tx.execute("INSERT INTO messages (conversation_id, role, content, created_at, sources, source_areas) VALUES (?1, 'assistant', 'Siap [1]', 0, ?2, 'legacy')", rusqlite::params![seed_id, sources])?;
         }
         tx.commit()?;
         Ok(())
@@ -164,6 +164,7 @@ async fn seed_turn(
         answer,
         1,
         conversations::AnswerExtras {
+            areas: Default::default(),
             sources,
             ..Default::default()
         },
@@ -387,7 +388,7 @@ async fn active_question_takes_priority_over_a_summary_that_no_longer_fits() {
     let (stored_id, stored_summary) = (id.clone(), summary.clone());
     state.db.call(move |c| {
         c.execute(
-            "INSERT INTO conversation_compactions (conversation_id, through_message_id, content) VALUES (?1, ?2, ?3)",
+            "INSERT INTO conversation_compactions (conversation_id, through_message_id, content, source_areas) VALUES (?1, ?2, ?3, 'legacy')",
             rusqlite::params![stored_id, boundary, stored_summary],
         )?;
         Ok(())
@@ -441,7 +442,7 @@ async fn failed_extension_keeps_the_previous_summary_and_recent_tail() {
     let saved_id = id.clone();
     state.db.call(move |c| {
         c.execute(
-            "INSERT INTO conversation_compactions (conversation_id, through_message_id, content) VALUES (?1, ?2, ?3)",
+            "INSERT INTO conversation_compactions (conversation_id, through_message_id, content, source_areas) VALUES (?1, ?2, ?3, 'legacy')",
             rusqlite::params![saved_id, old_boundary, RECAP],
         )?;
         Ok(())
@@ -593,10 +594,10 @@ async fn compaction_covers_old_middle_and_recent_messages_in_one_megabyte_chat()
         let answer = "x".repeat(10_000);
         for n in 0..100 {
             if n > 0 {
-                tx.execute("INSERT INTO messages (conversation_id, role, content, created_at) VALUES (?1, 'user', ?2, 0)",
+                tx.execute("INSERT INTO messages (conversation_id, role, content, created_at, source_areas) VALUES (?1, 'user', ?2, 0, '[]')",
                     rusqlite::params![seed_id, format!("Giliran {n:03}")])?;
             }
-            tx.execute("INSERT INTO messages (conversation_id, role, content, created_at) VALUES (?1, 'assistant', ?2, 0)",
+            tx.execute("INSERT INTO messages (conversation_id, role, content, created_at, source_areas) VALUES (?1, 'assistant', ?2, 0, '[]')",
                 rusqlite::params![seed_id, answer])?;
         }
         tx.commit()?;
@@ -661,7 +662,7 @@ async fn revoked_text_source_blocks_summarization_and_disclosure() {
         grant(vec!["Review", "Operasional"]).await.status,
         StatusCode::NO_CONTENT
     );
-    let cookie = login(&app, email, "password-alex-123")
+    let cookie = login(&app, email, "test-password-123")
         .await
         .cookie
         .unwrap();
@@ -716,8 +717,8 @@ async fn revoked_text_source_blocks_summarization_and_disclosure() {
     const FILE_ID: &str = "11111111111111111111111111111111";
     let for_file = id.clone();
     state.db.call(move |c| {
-        c.execute("INSERT INTO files (id, user_id, conversation_id, message_id, name, kind, size, spec, created_at)
-                   VALUES (?1, ?2, ?3, ?4, 'hasil.xlsx', 'xlsx', 0, '{}', 0)",
+        c.execute("INSERT INTO files (id, user_id, conversation_id, message_id, name, kind, size, spec, created_at, source_areas)
+                   VALUES (?1, ?2, ?3, ?4, 'hasil.xlsx', 'xlsx', 0, '{}', 0, 'legacy')",
             rusqlite::params![FILE_ID, user, for_file, answer_id])?;
         Ok(())
     }).await.unwrap();
@@ -758,7 +759,7 @@ async fn revoked_text_source_blocks_summarization_and_disclosure() {
             .status,
         StatusCode::UNAUTHORIZED
     );
-    let cookie = login(&app, email, "password-alex-123")
+    let cookie = login(&app, email, "test-password-123")
         .await
         .cookie
         .unwrap();
@@ -776,12 +777,7 @@ async fn revoked_text_source_blocks_summarization_and_disclosure() {
     .await;
     assert!(detail.body["summary"].is_null());
     assert_eq!(detail.body["messages"][1]["sources"], json!([]));
-    assert!(
-        detail.body["messages"][1]["content"]
-            .as_str()
-            .unwrap()
-            .starts_with("Contoh jawaban")
-    );
+    assert_eq!(detail.body["messages"][1]["content"], acl::ACCESS_REVOKED);
     for id in [id, blocked] {
         let events = chat_events(&app, &cookie, &id, "z".repeat(800)).await;
         assert!(events[0].1["summary"].is_null());
@@ -789,6 +785,7 @@ async fn revoked_text_source_blocks_summarization_and_disclosure() {
         let requests = vision.take();
         assert_eq!(requests.len(), 1);
         assert!(!requests[0]["input"].to_string().contains(RECAP));
+        assert!(!requests[0]["input"].to_string().contains("Contoh jawaban"));
         state.traces.flush().await;
         let conv = id.clone();
         let captured = state

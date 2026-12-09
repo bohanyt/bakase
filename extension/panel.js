@@ -10,6 +10,29 @@ const MAX_TEXT = 100000;
 const MAX_ACTION_TEXT = 24000;
 /** Sama dengan batas lampiran Office di server. */
 const MAX_FILE = 25 * 1024 * 1024;
+/** Fokus user hanya pelengkap: frame Excel Online yang lambat tidak boleh menahan Baca halaman. */
+const FOCUS_MS = 3000;
+/** Unduhan Excel dibatalkan kalau tidak ada data masuk selama ini (byte pertama boleh dua kali
+ * lebih lama, karena shared storage menyiapkan file dulu), lalu halaman dibaca dari layar. */
+const STALL_MS = 30000;
+/** Batas total satu unduhan Excel, supaya unduhan yang menetes sangat pelan tidak menahan panel. */
+const DOWNLOAD_MS = 5 * 60 * 1000;
+/** Kabar progres unduhan dikirim setiap kelipatan ini, atau paling jarang tiap PROGRESS_MS. */
+const PROGRESS_STEP = 512 * 1024;
+const PROGRESS_MS = 5000;
+/** Batas tiap pemanggilan ke frame saat membaca layar. Frame yang tidak pernah selesai dimuat tidak
+ * boleh membuat panel tertahan di status "sedang membaca". */
+const PROBE_MS = 5000;
+const FRAME_READ_MS = 15000;
+
+/** `promise`, atau gagal (atau `fallback` kalau diberikan) setelah `ms`. Timernya selalu dibersihkan. */
+function within(promise, ms, ...fallback) {
+  let timer;
+  const late = new Promise((resolve, reject) => {
+    timer = setTimeout(() => (fallback.length ? resolve(fallback[0]) : reject(new Error("waktu habis"))), ms);
+  });
+  return Promise.race([promise, late]).finally(() => clearTimeout(timer));
+}
 const REF = /^(?:f([1-9][0-9]{0,9}))?e[1-9][0-9]{0,15}$/;
 const frame = document.getElementById("app");
 const offline = document.getElementById("offline");
@@ -135,7 +158,10 @@ async function stillShowing(tab, documentId, url) {
   if (!documentId) return false;
   const [active] = await chrome.tabs.query({ active: true, windowId: tab.windowId });
   if (active?.id !== tab.id) return false;
-  const [probe] = await chrome.scripting.executeScript({ target: { tabId: tab.id, frameIds: [0] }, func: () => location.href });
+  // Frame utama yang macet dianggap bukan halaman yang sama, supaya panel tidak tertahan.
+  const [probe] = await within(
+    chrome.scripting.executeScript({ target: { tabId: tab.id, frameIds: [0] }, func: () => location.href }),
+    PROBE_MS, []);
   return probe?.documentId === documentId && probe.result === url;
 }
 
@@ -188,7 +214,11 @@ function mergeFrames(main, extra) {
 // Satu permintaan sekaligus. Watch terakhir dipertahankan sampai snapshot diganti.
 let current = null;
 let latest = null;
+// Unduhan Excel yang sedang berjalan: kabar progresnya dari tab diteruskan ke Bakase.
+let downloading = null;
 let nextBase = 0;
+/** Penanda panel ini, supaya urutan pembacaan hanya dibandingkan dengan pembacaan dari panel yang sama. */
+const READ_EPOCH = crypto.randomUUID();
 function refBase() {
   const base = nextBase;
   nextBase += 1000000;
@@ -217,12 +247,17 @@ const sendProgress = (id, text, details) =>
 async function readFrame(tabId, { frameId, documentId, url }, base, pageId = null) {
   const [r] = await chrome.scripting.executeScript({
     target: { tabId, documentIds: [documentId] },
-    func: (prefix, start, expectedUrl, sourcePageId) => {
+    func: (prefix, start, expectedUrl, sourcePageId, epoch) => {
       if (location.href !== expectedUrl) return null;
+      // Pembacaan lama yang baru jalan setelah pembacaan yang lebih baru (frame yang sempat macet
+      // lalu ditinggal) tidak boleh menimpa ref halaman.
+      const last = globalThis.__appRead;
+      if (last?.epoch === epoch && last.base > start) return null;
+      globalThis.__appRead = { epoch, base: start };
       if (sourcePageId) globalThis.AppSnapshot.watchFrame(sourcePageId, expectedUrl);
       return globalThis.AppSnapshot.readPage(prefix, start, !!sourcePageId);
     },
-    args: [frameId === 0 ? "" : `f${frameId}`, base, url, pageId],
+    args: [frameId === 0 ? "" : `f${frameId}`, base, url, pageId, READ_EPOCH],
   });
   return { frameId, documentId: r?.documentId, result: r?.result };
 }
@@ -232,8 +267,8 @@ async function readFrame(tabId, { frameId, documentId, url }, base, pageId = nul
 async function snapshot(tab, watch) {
   const tabId = tab.id;
   const probe = (target) => chrome.scripting.executeScript({ target, func: () => location.href });
-  const inspected = await probe({ tabId, allFrames: true }).catch(() => []);
-  if (!inspected.some((r) => r.frameId === 0)) inspected.unshift(...await probe({ tabId, frameIds: [0] }));
+  const inspected = await within(probe({ tabId, allFrames: true }), PROBE_MS).catch(() => []);
+  if (!inspected.some((r) => r.frameId === 0)) inspected.unshift(...await within(probe({ tabId, frameIds: [0] }), PROBE_MS));
   const frames = inspected.filter((r) => r.documentId && typeof r.result === "string")
     .map(({ frameId, documentId, result }) => ({ frameId, documentId, url: result }));
   const top = frames.find((r) => r.frameId === 0);
@@ -242,10 +277,12 @@ async function snapshot(tab, watch) {
   const inject = (documentIds) => chrome.scripting.executeScript({
     target: { tabId, documentIds }, files: ["lib/snapshot.js"],
   });
-  const installed = await inject(frames.map((f) => f.documentId)).catch(() => inject([top.documentId]));
+  const installed = await within(inject(frames.map((f) => f.documentId)), PROBE_MS)
+    .catch(() => within(inject([top.documentId]), PROBE_MS));
   const ready = new Set(installed.map((f) => f.documentId));
   const base = refBase();
-  const settled = await Promise.allSettled(frames.filter((f) => ready.has(f.documentId)).map((f) => readFrame(tabId, f, base)));
+  const settled = await Promise.allSettled(frames.filter((f) => ready.has(f.documentId))
+    .map((f) => within(readFrame(tabId, f, base), FRAME_READ_MS)));
   return settled.flatMap((s) => (s.status === "fulfilled" && s.value.result ? [s.value] : []));
 }
 
@@ -272,10 +309,27 @@ async function readFocusOf(tab) {
     await chrome.scripting.executeScript({ target, files: ["lib/snapshot.js"] });
     return chrome.scripting.executeScript({ target, func: () => globalThis.AppSnapshot?.readFocus?.() ?? [] });
   };
-  const results = await run({ tabId: tab.id, allFrames: true })
-    .catch(() => run({ tabId: tab.id, frameIds: [0] }))
+  // Injeksi ke semua frame menunggu tiap frame selesai dimuat; frame yang tidak pernah selesai
+  // tidak boleh menahan unduhan file. Setelah waktunya habis, frame utama tidak dicoba lagi.
+  let expired = false;
+  const reading = run({ tabId: tab.id, allFrames: true })
+    .catch(() => (expired ? [] : run({ tabId: tab.id, frameIds: [0] })))
     .catch(() => []);
+  const results = await within(reading, FOCUS_MS, []).finally(() => {
+    expired = true;
+  });
   return mergeFocus(results.map((r) => r.result));
+}
+
+const megabytes = (bytes) =>
+  (bytes / 1048576).toLocaleString("id-ID", { minimumFractionDigits: 1, maximumFractionDigits: 1 });
+
+/** Teks progres unduhan, misalnya "Mengambil file Excel… 6,2 dari 13,8 MB". */
+function downloadText(loaded, total) {
+  // content-length bisa ukuran terkompresi, jadi total yang terlampaui tidak disebut.
+  return total > 0 && loaded <= total
+    ? `Mengambil file Excel… ${megabytes(loaded)} dari ${megabytes(total)} MB`
+    : `Mengambil file Excel… ${megabytes(loaded)} MB`;
 }
 
 // excel-online:mulai
@@ -312,28 +366,59 @@ function excelDownloads(address) {
 
 /** Mengunduh file Excel dari tab itu sendiri, jadi memakai login user di browser (tanpa Microsoft
  * Graph). Hasilnya harus ZIP (xlsx/xlsm); halaman login atau error dilewati. */
-async function fetchExcel(tab, addresses) {
+async function fetchExcel(tab, addresses, token) {
   const [r] = await chrome.scripting.executeScript({
     target: { tabId: tab.id, frameIds: [0] },
-    func: async (candidates, max) => {
-      for (const address of candidates) {
+    func: async (candidates, max, progressToken, stallMs, step, everyMs, totalMs) => {
+      // Progres dikirim ke panel lewat runtime message; gagal kirim tidak menghentikan unduhan.
+      const report = (loaded, total) => {
         try {
-          const response = await fetch(address, { credentials: "include" });
+          chrome.runtime.sendMessage({ type: "app:unduh-excel", token: progressToken, loaded, total })?.catch?.(() => {});
+        } catch {
+          // Panel sudah ditutup.
+        }
+      };
+      for (const address of candidates) {
+        // Unduhan yang berhenti tanpa data (shared storage menggantung) dibatalkan supaya tidak menahan
+        // Baca halaman sampai batas waktunya habis.
+        // Byte pertama boleh ditunggu dua kali lebih lama (shared storage menyiapkan file dulu); setelah
+        // data mulai masuk, setiap jeda tanpa data paling lama stallMs.
+        const controller = new AbortController();
+        const abort = () => controller.abort();
+        let stall = setTimeout(abort, stallMs * 2);
+        const ceiling = setTimeout(abort, totalMs);
+        const alive = () => {
+          clearTimeout(stall);
+          stall = setTimeout(abort, stallMs);
+        };
+        try {
+          const response = await fetch(address, { credentials: "include", signal: controller.signal });
           if (!response.ok) continue;
-          if (Number(response.headers.get("content-length") || 0) > max) return { error: "too_big" };
+          const total = Number(response.headers.get("content-length") || 0);
+          if (total > max) return { error: "too_big" };
+          report(0, total);
           // Ukuran bisa tidak dikirim server, jadi batasnya ditegakkan sambil membaca.
           const reader = response.body.getReader();
           const parts = [];
           let size = 0;
+          let reported = 0;
+          let reportedAt = Date.now();
           for (;;) {
             const { done, value } = await reader.read();
             if (done) break;
+            if (!value?.length) continue;
+            alive();
             size += value.length;
             if (size > max) {
               await reader.cancel();
               return { error: "too_big" };
             }
             parts.push(value);
+            if (size - reported >= step || Date.now() - reportedAt >= everyMs) {
+              reported = size;
+              reportedAt = Date.now();
+              report(size, total);
+            }
           }
           const bytes = new Uint8Array(size);
           let at = 0;
@@ -355,17 +440,24 @@ async function fetchExcel(tab, addresses) {
           for (let i = 0; i < bytes.length; i += 0x8000) binary += String.fromCharCode(...bytes.subarray(i, i + 0x8000));
           return { name, data: btoa(binary) };
         } catch {
-          // Coba alamat berikutnya.
+          // Coba alamat berikutnya (termasuk unduhan yang dibatalkan karena macet).
+        } finally {
+          clearTimeout(stall);
+          clearTimeout(ceiling);
+          // Badan respons yang tidak dibaca habis (misalnya balasan bukan 200) ikut dihentikan.
+          abort();
         }
       }
       return null;
     },
-    args: [addresses, MAX_FILE],
+    args: [addresses, MAX_FILE, token, STALL_MS, PROGRESS_STEP, PROGRESS_MS, DOWNLOAD_MS],
   });
   return r?.result ?? null;
 }
 
 function excelName(name, title) {
+  // Karakter kontrol memang dibuang dari nama file.
+  // eslint-disable-next-line no-control-regex
   const clean = (value) => String(value || "").replace(/[\u0000-\u001f\\/:*?"<>|]+/g, " ").replace(/\s+/g, " ").trim();
   let base = clean(name) || clean(title).replace(/\s*[-–|]\s*(Microsoft\s+)?Excel.*$/i, "") || "File Excel";
   base = base.replace(/\.xls$/i, ".xlsx");
@@ -392,9 +484,15 @@ async function readPage(msg) {
     }
     const downloads = excelDownloads(tab.url);
     if (downloads.length) {
-      sendProgress(msg.id, "Mengambil file Excel…");
+      sendProgress(msg.id, "Mencatat sheet yang kamu buka…");
       const focus = await readFocusOf(tab).catch(() => "");
-      const file = await fetchExcel(tab, downloads).catch(() => null);
+      sendProgress(msg.id, "Mengambil file Excel…");
+      downloading = { id: msg.id, tabId: tab.id, token: crypto.randomUUID() };
+      const file = await fetchExcel(tab, downloads, downloading.token)
+        .catch(() => null)
+        .finally(() => {
+          downloading = null;
+        });
       if (file?.error === "too_big") {
         reply({ error: "File Excel ini lebih dari 25 MB. Unduh lalu lampirkan bagian yang dibutuhkan saja." });
         return;
@@ -595,6 +693,16 @@ async function verifyPage(msg) {
   frame.contentWindow.postMessage({ type: "app:verifikasi-hasil", id: msg.id, valid }, HUB);
 }
 
+// Progres unduhan Excel dari tab yang sedang dibaca.
+chrome.runtime.onMessage.addListener((msg, sender) => {
+  if (msg?.type !== "app:unduh-excel" || !downloading) return;
+  if (msg.token !== downloading.token || sender.tab?.id !== downloading.tabId) return;
+  const loaded = Number(msg.loaded);
+  const total = Number(msg.total);
+  if (!Number.isFinite(loaded) || loaded < 0 || !Number.isFinite(total) || total < 0) return;
+  sendProgress(downloading.id, downloadText(loaded, total));
+});
+
 chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   const page = latest;
   if (!page || msg?.pageId !== page.id || sender.tab?.id !== page.tab.id) return;
@@ -620,6 +728,156 @@ chrome.runtime.onMessage.addListener((msg, sender, sendResponse) => {
   }
 });
 
+// Tarik WhatsApp Web untuk Laporan IT. Pembaca ada di lib/waweb.js; alamat elemen dikirim
+// hub bersama permintaan. Hanya tab web.whatsapp.com yang sedang aktif yang dibaca.
+const WA = "https://web.whatsapp.com";
+let tarikanWa = null;
+
+async function tabWa() {
+  const tab = await activeTab();
+  let origin = "";
+  try {
+    origin = tab?.url ? new URL(tab.url).origin : "";
+  } catch {
+    origin = "";
+  }
+  if (origin !== WA) throw new Error("Buka tab web.whatsapp.com dulu, lalu jalankan dari panel Bakase di sampingnya.");
+  return tab;
+}
+
+async function jalankanWa(tabId, fungsi, ...args) {
+  const target = { tabId, frameIds: [0] };
+  await chrome.scripting.executeScript({ target, files: ["lib/waweb.js"] });
+  const [r] = await chrome.scripting.executeScript({
+    target,
+    func: (fungsi, args) => globalThis.appWa?.[fungsi]?.(...args) ?? { gagal: "pembaca", pesan: "Pembaca WhatsApp Web tidak termuat." },
+    args: [fungsi, args],
+  });
+  return r?.result;
+}
+
+/** Penangkap file dokumen di dunia halaman WhatsApp Web (lihat lib/waweb-tangkap.js). */
+async function pasangTangkapWa(tabId) {
+  await chrome.scripting.executeScript({ target: { tabId, frameIds: [0] }, world: "MAIN", files: ["lib/waweb-tangkap.js"] });
+}
+
+const URUTAN_WA = ["day,month,year", "month,day,year", "year,month,day"];
+function urutanWa(u) {
+  return Array.isArray(u) && u.every((x) => typeof x === "string") && URUTAN_WA.includes(u.join()) ? u : null;
+}
+
+function keBuffer(base64) {
+  const biner = atob(base64);
+  const bytes = new Uint8Array(biner.length);
+  for (let i = 0; i < biner.length; i += 1) bytes[i] = biner.charCodeAt(i);
+  return bytes.buffer;
+}
+
+async function daftarWa(msg) {
+  const balas = (data) => frame.contentWindow.postMessage({ type: "app:wa-daftar-hasil", id: msg.id, ...data }, HUB);
+  try {
+    const tab = await tabWa();
+    const hasil = await jalankanWa(tab.id, "daftar", msg.konfigurasi, msg.dari);
+    if (!hasil || hasil.gagal) balas({ error: hasil?.pesan ?? "Daftar chat tidak bisa dibaca.", kode: hasil?.gagal ?? "tidak-dikenal" });
+    else balas({ chats: hasil.chats, urutan: urutanWa(hasil.urutan), ganda: Number(hasil.ganda) || 0 });
+  } catch (e) {
+    balas({ error: e instanceof Error ? e.message : "Daftar chat tidak bisa dibaca.", kode: "tab" });
+  }
+}
+
+async function tarikWa(msg) {
+  const kirim = (data, transfer = []) => frame.contentWindow.postMessage({ id: msg.id, ...data }, HUB, transfer);
+  if (tarikanWa) return kirim({ type: "app:wa-gagal", error: "Masih ada tarikan WhatsApp yang berjalan.", kode: "sibuk" });
+  const chats = Array.isArray(msg.chats) ? msg.chats.filter((c) => typeof c === "string").slice(0, 200) : [];
+  const permintaan = { id: msg.id, tabId: null, batal: false };
+  tarikanWa = permintaan;
+  let tab;
+  let memasang = false;
+  const cekBatal = () => {
+    if (permintaan.batal) throw new Error("Tarikan dibatalkan.");
+  };
+  const teks = (ke) => `Bakase sedang membaca ${ke} dari ${chats.length} chat. Jangan klik dulu sampai selesai.`;
+  try {
+    tab = await tabWa();
+    cekBatal();
+    memasang = true;
+    await jalankanWa(tab.id, "pasangLapisan", teks(1));
+    permintaan.tabId = tab.id;
+    cekBatal();
+    for (let i = 0; i < chats.length; i += 1) {
+      const nama = chats[i];
+      if (i > 0) {
+        // Jeda acak 2-6 detik antar-chat, supaya ritmenya tidak seperti mesin.
+        const henti = await jalankanWa(tab.id, "jeda", 2000 + Math.random() * 4000);
+        cekBatal();
+        if (!henti || henti.gagal) {
+          kirim({ type: "app:wa-gagal", error: henti?.pesan ?? "Tarikan berhenti.", kode: henti?.gagal ?? "tidak-dikenal" });
+          return;
+        }
+      }
+      const progres = { type: "app:wa-progres", ke: i + 1, total: chats.length, nama };
+      kirim(progres);
+      await jalankanWa(tab.id, "ubahLapisan", teks(i + 1));
+      cekBatal();
+      await pasangTangkapWa(tab.id);
+      cekBatal();
+      // Membaca chat lalu mengambil dokumennya bisa lebih dari 6 menit; kabar tiap menit supaya hub
+      // tidak menganggap extension putus.
+      const denyut = setInterval(() => { if (!permintaan.batal) kirim(progres); }, 60_000);
+      let hasil;
+      try {
+        hasil = await jalankanWa(tab.id, "tarik", msg.konfigurasi, nama, msg.dari, msg.sampai, urutanWa(msg.urutan));
+      } finally {
+        clearInterval(denyut);
+      }
+      cekBatal();
+      if (!hasil || hasil.gagal) {
+        kirim({ type: "app:wa-gagal", error: hasil?.pesan ?? "Chat tidak bisa dibaca.", kode: hasil?.gagal ?? "tidak-dikenal" });
+        return;
+      }
+      const gambar = hasil.gambar.map((g) => ({ nama: g.nama, bytes: keBuffer(g.base64) }));
+      const dokumen = (hasil.dokumen ?? []).map((d) => ({ nama: d.nama, bytes: keBuffer(d.base64) }));
+      kirim(
+        {
+          type: "app:wa-chat",
+          nama,
+          pesan: hasil.pesan,
+          gambar,
+          dokumen,
+          dokumenGagal: hasil.dokumenGagal ?? {},
+          riwayatSejak: hasil.riwayatSejak,
+          dibaca: hasil.dibaca,
+        },
+        [...gambar, ...dokumen].map((g) => g.bytes),
+      );
+    }
+    kirim({ type: "app:wa-selesai" });
+  } catch (e) {
+    if (permintaan.batal) kirim({ type: "app:wa-gagal", error: "Tarikan dibatalkan.", kode: "batal" });
+    else if (!tab) kirim({ type: "app:wa-gagal", error: e.message, kode: "tab" });
+    else kirim({ type: "app:wa-gagal", error: "Tab WhatsApp Web tertutup atau berpindah halaman. Tidak ada yang dikirim dari chat yang belum selesai.", kode: "tab" });
+  } finally {
+    try {
+      if (memasang) await jalankanWa(tab.id, "lepasLapisan");
+    } catch {
+      // Tab sudah tertutup.
+    } finally {
+      tarikanWa = null;
+    }
+  }
+}
+
+async function batalWa(msg) {
+  if (!tarikanWa || tarikanWa.id !== msg.id || tarikanWa.batal) return;
+  tarikanWa.batal = true;
+  if (tarikanWa.tabId === null) return;
+  try {
+    await jalankanWa(tarikanWa.tabId, "batal");
+  } catch {
+    // Tab sudah tertutup; tarikan berhenti sendiri.
+  }
+}
+
 window.addEventListener("message", (event) => {
   if (event.origin !== HUB || event.source !== frame.contentWindow) return;
   const msg = event.data;
@@ -630,6 +888,9 @@ window.addEventListener("message", (event) => {
   }
   if (typeof msg.id !== "string") return;
   if (msg.type === "app:baca-halaman") void readPage(msg);
+  else if (msg.type === "app:wa-daftar") void daftarWa(msg);
+  else if (msg.type === "app:wa-tarik") void tarikWa(msg);
+  else if (msg.type === "app:wa-batal") void batalWa(msg);
   else if (msg.type === "app:aksi-halaman") void actOnPage(msg);
   else if (msg.type === "app:verifikasi-halaman") void verifyPage(msg);
   else if (msg.type === "app:batal-aksi" && current?.id === msg.id && current.pageId === msg.pageId) {

@@ -34,7 +34,7 @@ fn resume_commits_whole_files_and_cleans_last_reference() {
         .unwrap();
     assert_eq!(store.begin(1, &first).unwrap(), FileState::Work);
     assert!(!store.has(&hash).unwrap());
-    assert!(store::document(&path, 1, &first).unwrap().is_empty());
+    assert_eq!(store.counts().unwrap(), (0, 0));
     store
         .finish(
             1,
@@ -50,8 +50,6 @@ fn resume_commits_whole_files_and_cleans_last_reference() {
         )
         .unwrap();
     assert_eq!(store.counts().unwrap(), (1, 2));
-    assert_eq!(store::document(&path, 1, &first).unwrap().len(), 1);
-    assert!(store::document(&path, 1, &second).unwrap().is_empty());
     store.reconcile(&HashMap::from([(2, second)])).unwrap();
     assert_eq!(store.counts().unwrap(), (1, 1));
     store.reconcile(&HashMap::new()).unwrap();
@@ -81,6 +79,91 @@ fn failed_and_interrupted_files_are_retried_only_after_a_change() {
         .unwrap();
     assert_eq!(store.begin(1, &changed).unwrap(), FileState::Work);
     assert_eq!(store.begin(2, &changed).unwrap(), FileState::Work);
+}
+
+#[test]
+fn audit_names_store_states_and_reread_causes() {
+    use store::Audit;
+    let dir = Temp::new();
+    let path = dir.0.join("uji.sqlite");
+    let stamp = [1; 32];
+    let mut store = Store::open(&path).unwrap();
+    store.begin(1, &stamp).unwrap();
+    store
+        .finish(
+            1,
+            Vectors::from([([9; 32], (vec!["halaman:1".into()], vec![0.0; eg2::DIM]))]),
+        )
+        .unwrap();
+    store.begin(2, &stamp).unwrap();
+    store.finish(2, Vectors::new()).unwrap();
+    store.begin(3, &stamp).unwrap();
+    store.fail(3).unwrap();
+    store.begin(4, &stamp).unwrap();
+    let conn = store::open_reader(&path).unwrap();
+    let states = [1, 2, 3, 4, 5].map(|id| store::audit(&conn, id, &stamp).unwrap());
+    assert_eq!(
+        states,
+        [
+            Audit::Indexed,
+            Audit::NoImages,
+            Audit::Failed,
+            Audit::Interrupted,
+            Audit::Missing
+        ]
+    );
+    // Catatan untuk versi file lain tidak dihitung.
+    assert_eq!(store::audit(&conn, 1, &[2; 32]).unwrap(), Audit::Missing);
+    drop(conn);
+    assert_eq!(store.retry_failed().unwrap(), 1);
+    assert_eq!(store.begin(3, &stamp).unwrap(), FileState::Work);
+    assert_eq!(store.begin(1, &stamp).unwrap(), FileState::Done);
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .unwrap();
+    let target = |name: &str, kind| {
+        let path = dir.0.join(name);
+        let (size, mtime) = ingest::file_stamp(&fs::metadata(&path).unwrap());
+        Target {
+            id: 1,
+            path,
+            stamp,
+            size,
+            mtime,
+            kind,
+        }
+    };
+    RgbImage::from_pixel(128, 128, image::Rgb([20, 40, 60]))
+        .save(dir.0.join("besar.png"))
+        .unwrap();
+    RgbImage::from_pixel(8, 8, image::Rgb([20, 40, 60]))
+        .save(dir.0.join("kecil.png"))
+        .unwrap();
+    fs::write(dir.0.join("rusak.png"), "bukan gambar").unwrap();
+    let cause = |name, kind| audit::cause(&runtime, &target(name, kind));
+    assert_eq!(cause("besar.png", Kind::Direct), "pembaca_berhasil");
+    fs::write(dir.0.join("rusak.pdf"), "bukan pdf").unwrap();
+    assert_eq!(cause("rusak.pdf", Kind::Pdf), "pdf_gagal_baca");
+    assert_eq!(cause("kecil.png", Kind::Direct), "tanpa_gambar");
+    assert_eq!(cause("rusak.png", Kind::Direct), "gambar_gagal_decode");
+    assert_eq!(
+        cause("rusak.png", Kind::Unsupported),
+        "format_tidak_didukung"
+    );
+    assert_eq!(cause("rusak.png", Kind::Unreadable), "jenis_tidak_terbaca");
+    let mut changed = target("besar.png", Kind::Direct);
+    changed.size += 1;
+    assert_eq!(audit::cause(&runtime, &changed), "berubah");
+}
+
+#[test]
+fn skipped_files_are_grouped_by_known_extension() {
+    assert_eq!(file_group("Folder.Lama/Laporan.XLSX"), "xlsx");
+    assert_eq!(file_group("a/b.pdf"), "pdf");
+    assert_eq!(file_group("catatan.txt"), "lain");
+    assert_eq!(file_group("foto/Mesin.JPG"), "langsung");
+    assert_eq!(file_group("tanpa-ekstensi"), "lain");
 }
 
 fn model_artifacts(folder: &Path) -> Tokens {
@@ -242,8 +325,23 @@ fn processing_continues_after_panic_and_discards_stale_file_results() {
     assert_eq!(work.vectors.values().next().unwrap().0, ["satu", "dua"]);
 }
 
+/// Berkas asli gambar menurut jalur live yang dipakai pencarian dan thumbnail.
+async fn live_original(
+    cfg: &Config,
+    db: &Db,
+    index: &DocIndex,
+    user: &AuthUser,
+    id: i64,
+) -> Option<PathBuf> {
+    let row = documents::rows(db, index.table(), vec![id])
+        .await
+        .unwrap()
+        .remove(&id)?;
+    live::original(index, user, &cfg.sources, &row).unwrap()
+}
+
 #[tokio::test]
-async fn image_reference_uses_source_document_access() {
+async fn image_scan_and_search_follow_source_access() {
     let temp = Temp::new();
     let config = temp.0.join("uji.toml");
     fs::write(
@@ -274,7 +372,12 @@ visibility = { type = "admin" }
     fs::write(root.join("contoh.txt"), "Torsi sintetis Contoh").unwrap();
     ingest::run(&restricted, false, None).await.unwrap();
     cfg.sources[0].visibility = Visibility::Departemen(vec!["Contoh".into()]);
-    assert_eq!(targets(&cfg).unwrap().len(), 1);
+    let (found, skipped) = scan(&cfg).unwrap();
+    assert_eq!(found.len(), 1);
+    assert_eq!(
+        skipped,
+        Skipped::from([(("jenis_tanpa_gambar", "lain"), 1)])
+    );
     let db = Db::open_read_only(&cfg.data_dir).unwrap();
     let id: i64 = db
         .call(|conn| {
@@ -289,6 +392,9 @@ visibility = { type = "admin" }
     let model = cfg.gambar.as_ref().unwrap();
     let tokens = model_artifacts(&model.model);
     let output = store_path(&cfg.data_dir, model, tokens).unwrap();
+    // Pemeriksaan berjalan dari dalam runtime seperti di CLI, tanpa membuat simpanan.
+    audit::run(cfg.clone(), 50).unwrap();
+    assert!(!output.parent().unwrap().exists());
     fs::create_dir_all(output.parent().unwrap()).unwrap();
     let mut store = Store::open(&output).unwrap();
     let (size, mtime) = ingest::file_stamp(&fs::metadata(&path).unwrap());
@@ -310,12 +416,7 @@ visibility = { type = "admin" }
         role: Role::User,
         departments: vec!["Operasional".into()],
     };
-    assert!(
-        for_document(&cfg, &db, &index, &user, id)
-            .await
-            .unwrap()
-            .is_empty()
-    );
+    assert!(live_original(&cfg, &db, &index, &user, id).await.is_none());
     user.departments.push("Contoh".into());
     let assert_index_access = |expected_count| {
         let names = ["Dokumen Uji".to_string()];
@@ -338,36 +439,43 @@ visibility = { type = "admin" }
         assert_eq!(allowed.len(), expected_count * 2);
     };
     assert_index_access(0);
-    assert!(
-        for_document(&cfg, &db, &index, &user, id)
-            .await
-            .unwrap()
-            .is_empty()
-    );
+    // Label di database masih admin dari ingest pertama.
+    assert!(live_original(&cfg, &db, &index, &user, id).await.is_none());
     assert_eq!(ingest::run(&cfg, false, None).await.unwrap().read, 2);
     index.reload().unwrap();
     assert_index_access(1);
-    let allowed = for_document(&cfg, &db, &index, &user, id).await.unwrap();
-    assert_eq!(allowed.len(), 1);
-    assert_eq!(allowed[0].location, "");
-    assert_eq!(allowed[0].vector.len(), eg2::DIM);
+    let found = live_original(&cfg, &db, &index, &user, id).await.unwrap();
+    assert_eq!(found.canonicalize().unwrap(), path.canonicalize().unwrap());
+    // Label config yang lebih sempit dari label database tetap menolak.
     assert!(
-        for_document(&restricted, &db, &index, &user, id)
+        live_original(&restricted, &db, &index, &user, id)
             .await
-            .unwrap()
-            .is_empty()
+            .is_none()
     );
     let mut moved = cfg.clone();
     moved.sources[0].path = temp.0.join("sumber-baru");
     fs::create_dir(&moved.sources[0].path).unwrap();
-    assert!(targets(&moved).unwrap().is_empty());
+    // Sesudah ada simpanan, pemeriksaan tidak menambah file apa pun di foldernya.
+    let files = || fs::read_dir(output.parent().unwrap()).unwrap().count();
+    let before = files();
+    audit::run(cfg.clone(), 0).unwrap();
+    assert_eq!(files(), before);
+    let (found, skipped) = scan(&moved).unwrap();
+    assert!(found.is_empty());
+    assert_eq!(
+        skipped,
+        Skipped::from([
+            (("sumber_tidak_cocok", "langsung"), 1),
+            (("sumber_tidak_cocok", "lain"), 1)
+        ])
+    );
     assert!(
-        for_document(&moved, &db, &index, &user, id)
+        live_original(&moved, &db, &index, &user, id)
             .await
-            .unwrap()
-            .is_empty()
+            .is_none()
     );
 
+    // Database sudah Umum, tetapi index masih Contoh: entri index yang menentukan.
     let write_db = Db::open(&cfg.data_dir).unwrap();
     let public = serde_json::to_string(&Visibility::Umum).unwrap();
     write_db
@@ -381,10 +489,9 @@ visibility = { type = "admin" }
     public_cfg.sources[0].visibility = Visibility::Umum;
     user.departments = vec!["Operasional".into()];
     assert!(
-        for_document(&public_cfg, &db, &index, &user, id)
+        live_original(&public_cfg, &db, &index, &user, id)
             .await
-            .unwrap()
-            .is_empty()
+            .is_none()
     );
     write_db
         .call(move |conn| {
@@ -397,12 +504,7 @@ visibility = { type = "admin" }
         .await
         .unwrap();
     user.departments = vec!["Contoh".into()];
-    assert!(
-        for_document(&cfg, &db, &index, &user, id)
-            .await
-            .unwrap()
-            .is_empty()
-    );
+    assert!(live_original(&cfg, &db, &index, &user, id).await.is_none());
     assert!(targets(&cfg).unwrap().is_empty());
     write_db
         .call(move |conn| {
@@ -414,20 +516,10 @@ visibility = { type = "admin" }
         })
         .await
         .unwrap();
-    assert_eq!(
-        for_document(&cfg, &db, &index, &user, id)
-            .await
-            .unwrap()
-            .len(),
-        1
-    );
-    fs::remove_file(path).unwrap();
-    assert!(
-        for_document(&cfg, &db, &index, &user, id)
-            .await
-            .unwrap()
-            .is_empty()
-    );
+    assert!(live_original(&cfg, &db, &index, &user, id).await.is_some());
+    // Berkas sumber yang sudah dihapus tidak dibuka lagi.
+    fs::remove_file(&path).unwrap();
+    assert!(live_original(&cfg, &db, &index, &user, id).await.is_none());
 }
 
 #[tokio::test(start_paused = true)]
@@ -620,13 +712,13 @@ visibility = { type = "departemen", departments = ["Review"] }
             [user_id],
         )?;
         c.execute(
-            "INSERT INTO messages (conversation_id, role, content, created_at, sources)
-             VALUES ('uji-gambar', 'assistant', 'Ringkasan rahasia sintetis.', 0, ?)",
+            "INSERT INTO messages (conversation_id, role, content, created_at, sources, source_areas)
+             VALUES ('uji-gambar', 'assistant', 'Ringkasan rahasia sintetis.', 0, ?, 'legacy')",
             params![json!([evidence]).to_string()],
         )?;
         c.execute(
-            "INSERT INTO conversation_compactions (conversation_id, through_message_id, content)
-             VALUES ('uji-gambar', ?1, 'Ringkasan obrolan dengan bukti gambar sintetis.')",
+            "INSERT INTO conversation_compactions (conversation_id, through_message_id, content, source_areas)
+             VALUES ('uji-gambar', ?1, 'Ringkasan obrolan dengan bukti gambar sintetis.', 'legacy')",
             [c.last_insert_rowid()],
         )?;
         Ok(())

@@ -1,5 +1,6 @@
-//! Satu giliran chat aktif per percakapan. Catatannya hanya di memori, jadi hilang sendiri kalau
-//! proses berhenti. Saat pindah slot, dua slot sempat bisa menjalankan percakapan yang sama.
+//! Satu giliran chat aktif per percakapan, dan paling banyak `MAX_PER_USER` per user di semua
+//! percakapannya. Catatannya hanya di memori, jadi hilang sendiri kalau proses berhenti. Saat pindah
+//! slot, dua slot sempat bisa menjalankan percakapan yang sama.
 
 use std::{
     collections::HashMap,
@@ -15,6 +16,10 @@ use crate::error::ApiError;
 /// Tombol Hentikan baru terlihat server saat penulisan berikutnya ke browser, paling lama satu
 /// jarak keepalive SSE (15 detik).
 const WAIT: Duration = Duration::from_secs(20);
+
+/// Giliran yang boleh berjalan bersamaan untuk satu user, supaya satu akun tidak menghabiskan
+/// kuota dan antrean model untuk semua orang.
+pub const MAX_PER_USER: usize = 3;
 
 type Key = (i64, String);
 
@@ -76,6 +81,15 @@ impl ActiveTurns {
                     .map_err(|_| anyhow::anyhow!("daftar giliran aktif rusak"))?;
                 match turns.get(&key) {
                     None => {
+                        if turns.keys().filter(|(user, _)| *user == user_id).count() >= MAX_PER_USER
+                        {
+                            return Err(ApiError::new(
+                                StatusCode::TOO_MANY_REQUESTS,
+                                format!(
+                                    "Masih ada {MAX_PER_USER} jawaban yang berjalan di obrolan lain. Tunggu salah satu selesai, lalu kirim lagi."
+                                ),
+                            ));
+                        }
                         let (cancel, cancelled) = watch::channel(false);
                         let (finished, done) = watch::channel(());
                         let turn_id = turn_id.map(str::to_string);
@@ -118,6 +132,7 @@ impl ActiveTurns {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::response::IntoResponse;
 
     #[tokio::test(start_paused = true)]
     async fn another_tab_waits_then_is_refused() {
@@ -158,5 +173,34 @@ mod tests {
         assert!(next.is_ok());
         assert!(started.elapsed() < Duration::from_secs(1));
         task.await.unwrap();
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn one_user_runs_at_most_three_turns_across_conversations() {
+        let turns = ActiveTurns::default();
+        let mut held = Vec::new();
+        for conversation in ["a", "b", "c"] {
+            held.push(turns.claim(1, conversation, None, None).await.unwrap());
+        }
+        // Giliran keempat ditolak langsung (tanpa menunggu), user lain tidak ikut tertahan.
+        let refused = turns.claim(1, "d", None, None).await.err().unwrap();
+        assert_eq!(
+            refused.into_response().status(),
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        let _other = turns.claim(2, "d", None, None).await.unwrap();
+        // Pesan berikutnya di percakapan yang sedang berjalan tetap mengikuti aturan per percakapan.
+        assert_eq!(
+            turns
+                .claim(1, "a", None, None)
+                .await
+                .err()
+                .unwrap()
+                .into_response()
+                .status(),
+            StatusCode::CONFLICT
+        );
+        held.pop();
+        assert!(turns.claim(1, "d", None, None).await.is_ok());
     }
 }

@@ -1,14 +1,16 @@
 import { DownloadSimpleIcon } from "@phosphor-icons/react";
 import { useEffect, useState } from "react";
-import { Streamdown } from "streamdown";
-import { api } from "./api";
+import { Streamdown, type ControlsConfig } from "streamdown";
+import { api, ApiError } from "./api";
 import { BlockedImage } from "./BlockedImage";
-import { isSourceImage, sourcePreviewPage, sourcePreviewText, statusNote, type DocumentItem } from "./documents";
+import { CHUNK_GONE, isSourceImage, pdfCitationNote, showPdfAfterChunkError, sourcePreviewPage, sourcePreviewText, statusNote, type DocumentItem } from "./documents";
 import { FileIcon } from "./FileIcon";
 import { ImageSourceThumb } from "./ImageGallery";
 import { DOCUMENT_REMARK_PLUGINS } from "./markdownText";
 import { PreviewPanel } from "./FilePreview";
 import { kindLabel, placeLabel, sourceName, type SourceRef } from "./messages";
+import { isOfficeKind } from "./officeFrame";
+import { OfficePreview } from "./OfficePreview";
 import { ImagePreview, PdfPreview } from "./OriginalPreview";
 
 type Chunk = {
@@ -20,6 +22,7 @@ type Chunk = {
 /** Spreadsheet dan dokumen Office dibaca sebagai markdown (tabel, judul). */
 const MARKDOWN_KINDS = new Set(["xlsx", "xls", "xlsm", "docx", "doc", "pptx", "ppt", "md"]);
 const PREVIEW_COMPONENTS = { img: BlockedImage };
+const PREVIEW_CONTROLS: ControlsConfig = { table: false, code: false, mermaid: false };
 
 const TABLE_SEPARATOR = /^\s*\|?\s*:?-{3,}:?\s*(\|\s*:?-{3,}:?\s*)*\|?\s*$/;
 
@@ -50,7 +53,7 @@ export function ChunkText({ kind, text }: { kind: string; text: string }) {
         components={PREVIEW_COMPONENTS}
         // Isi dokumen tidak pernah dibaca sebagai HTML: `<Review-01>` tetap tampil apa adanya.
         remarkPlugins={DOCUMENT_REMARK_PLUGINS}
-        controls={{ table: false, code: false, mermaid: false }}
+        controls={PREVIEW_CONTROLS}
       >
         {MARKDOWN_KINDS.has(kind) ? text : keepLines(text)}
       </Streamdown>
@@ -82,15 +85,22 @@ export function SourcePreview({
   onClose: () => void;
 }) {
   const [data, setData] = useState<Chunk | null>(null);
-  const [error, setError] = useState<string | null>(null);
+  const [error, setError] = useState<{ message: string; status: number | null } | null>(null);
   const [attempt, setAttempt] = useState(0);
 
   useEffect(() => {
     if (source.image) return;
     let stale = false;
     api<Chunk>(`/api/documents/chunks/${encodeURIComponent(source.chunk_id)}`).then(
-      (d) => !stale && setData(d),
-      (err) => !stale && setError(err instanceof Error ? err.message : "Gagal memuat dokumen."),
+      (d) => {
+        if (stale) return;
+        setData(d);
+        setError(null);
+      },
+      // Galat tanpa kode berasal dari browser (jaringan) dan pesannya berbahasa Inggris.
+      (err) => !stale && setError(err instanceof ApiError
+        ? { message: err.message, status: err.status }
+        : { message: "Gagal memuat dokumen. Periksa koneksi, lalu coba lagi.", status: null }),
     );
     return () => {
       stale = true;
@@ -99,7 +109,8 @@ export function SourcePreview({
 
   const title = sourceName(source);
   const page = originalPage ?? sourcePreviewPage(source.page, data?.page);
-  const pdf = source.kind === "pdf" && (originalPage != null || source.image || data || (error && source.doc_id > 0));
+  const pdf = source.kind === "pdf" && (originalPage != null || source.image || data
+    || (error && showPdfAfterChunkError(error.status) && source.doc_id > 0));
   const url = `/api/documents/${source.doc_id}/file`;
   const quoteSource = [title, placeLabel(source.kind, page)].filter(Boolean).join(" · ");
   const text = data?.text ? (
@@ -109,6 +120,19 @@ export function SourcePreview({
   const thumbnail = source.image ? (
     <div className="source-image-location"><ImageSourceThumb source={source} /></div>
   ) : undefined;
+  const chunkView = !data && !error ? (
+    <div className="loading">Memuat potongan…</div>
+  ) : error ? (
+    <p className="preview-note original-failure">
+      <span role="status">{error.message}</span>
+      <button type="button" onClick={() => { setError(null); setAttempt((n) => n + 1); }}>Coba lagi</button>
+    </p>
+  ) : text ? (
+    <>
+      {text}
+      <p className="preview-note">Ini potongan yang dibaca Bakase. Isi lengkapnya ada di dokumen asli.</p>
+    </>
+  ) : data && <p className="doc-note">{statusNote(data.document.status)}</p>;
 
   return (
     <PreviewPanel
@@ -128,24 +152,25 @@ export function SourcePreview({
         <p className="source-meta">{[`Sumber ${source.source}`, kindLabel(source.kind), source.image.place].filter(Boolean).join(" · ")}</p>
       )}
       {pdf ? (
-        <PdfPreview docId={source.doc_id} title={title} initialPage={page ?? 1} pageCount={data?.document.pages ?? 0}
-          excerpt={data?.page != null && data.page === page ? data.text : undefined}
-          documentText={data?.page === null ? data.text : undefined} failureFallback={thumbnail} />
+        <>
+          {error && (
+            <p className="preview-note original-failure">
+              <span role="status">{pdfCitationNote(error.status, error.message)}</span>
+              {/* Galat dibiarkan tampil sampai percobaan baru selesai, supaya PDF di bawahnya tidak dimuat ulang. */}
+              {error.status !== CHUNK_GONE && (
+                <button type="button" onClick={() => setAttempt((n) => n + 1)}>Coba lagi potongan</button>
+              )}
+            </p>
+          )}
+          <PdfPreview docId={source.doc_id} title={title} initialPage={page ?? 1} pageCount={data?.document.pages ?? 0}
+            excerpt={data?.page != null && data.page === page ? data.text : undefined}
+            documentText={data?.page === null ? data.text : undefined} failureFallback={thumbnail} />
+        </>
       ) : thumbnail && originalPage == null ? thumbnail : isSourceImage(source.kind) ? (
         <ImagePreview url={url} title={title} fallback={text} />
-      ) : !data && !error ? (
-        <div className="loading">Memuat potongan…</div>
-      ) : error ? (
-        <p className="preview-note original-failure">
-          <span role="status">{error}</span>
-          <button type="button" onClick={() => { setError(null); setAttempt((n) => n + 1); }}>Coba lagi</button>
-        </p>
-      ) : text ? (
-        <>
-          {text}
-          <p className="preview-note">Ini potongan yang dibaca Bakase. Isi lengkapnya ada di dokumen asli.</p>
-        </>
-      ) : data && <p className="doc-note">{statusNote(data.document.status)}</p>}
+      ) : isOfficeKind(source.kind) && source.doc_id > 0 ? (
+        <OfficePreview url={url} kind={source.kind} title={title} slide={page} excerpt={data?.text} fallback={chunkView} />
+      ) : chunkView}
     </PreviewPanel>
   );
 }

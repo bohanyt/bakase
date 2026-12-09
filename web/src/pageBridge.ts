@@ -9,7 +9,12 @@ import { allowedOrigin, readProgress, readReply, type PageRead } from "./pageRea
 import { pageActionTiming, readActionReply, readTableProgress, type ActionReply, type PageAction } from "./pageAction.ts";
 import { createPageSession, pageChanged, type LivePage } from "./pageSession.ts";
 
+/** Baca halaman dibatalkan kalau extension diam selama ini. Setiap kabar progres (misalnya MB unduhan
+ * Excel yang bertambah) memulai hitungan lagi, jadi file besar yang terus bergerak tidak dibatalkan. */
 const TIMEOUT_MS = 120_000;
+/** Batas mutlak, cukup untuk unduhan Excel terlama (5 menit) lalu membaca layar, supaya panel yang
+ * terus mengirim kabar progres tidak membuat Bakase menunggu selamanya. */
+const MAX_MS = 10 * 60_000;
 
 const session = createPageSession();
 
@@ -76,6 +81,7 @@ export function requestPage(
   origin: string,
   onProgress: (text: string) => void = () => {},
   timeoutMs = TIMEOUT_MS,
+  maxMs = MAX_MS,
 ): Promise<PageRead> {
   const id = newId();
   session.forget();
@@ -83,11 +89,18 @@ export function requestPage(
     const done = () => {
       window.removeEventListener("message", onMessage);
       clearTimeout(timer);
+      clearTimeout(limit);
+    };
+    const expire = () => {
+      done();
+      reject(new Error("Halaman terlalu lama dibaca: 2 menit tanpa kemajuan. Coba lagi, atau tutup dulu bagian yang sangat panjang."));
     };
     const onMessage = (event: MessageEvent) => {
       if (event.source !== window.parent || event.origin !== origin) return;
       const progress = readProgress(event.data, id);
       if (progress) {
+        clearTimeout(timer);
+        timer = setTimeout(expire, timeoutMs);
         onProgress(progress);
         return;
       }
@@ -101,10 +114,11 @@ export function requestPage(
         resolve(page);
       }
     };
-    const timer = setTimeout(() => {
+    let timer = setTimeout(expire, timeoutMs);
+    const limit = setTimeout(() => {
       done();
-      reject(new Error("Halaman terlalu lama dibaca. Coba lagi, atau tutup dulu bagian yang sangat panjang."));
-    }, timeoutMs);
+      reject(new Error("Halaman terlalu lama dibaca: lebih dari 10 menit. Coba lagi."));
+    }, maxMs);
     window.addEventListener("message", onMessage);
     window.parent.postMessage({ type: "app:baca-halaman", id }, origin);
   });

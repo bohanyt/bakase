@@ -5,7 +5,7 @@ import { currentTheme } from "./theme";
 
 import { COPY, type Status } from "./microsoftLogin";
 
-const ERROR_STATUSES: readonly Status[] = ["wrong", "unavailable", "invalid", "disabled", "linked", "pilot"];
+const ERROR_STATUSES: readonly Status[] = ["wrong", "unavailable", "invalid", "disabled", "linked", "admin", "pilot"];
 const FLOW_MS = 10 * 60 * 1000;
 
 function startMicrosoft(pilot: boolean, tab: boolean, signal: AbortSignal) {
