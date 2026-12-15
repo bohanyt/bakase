@@ -71,6 +71,9 @@ pub struct SourceRef {
     pub(crate) image: Option<crate::image_index::Picture>,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub(crate) evidence_only: bool,
+    /// File Saya yang dikutip, bukan dokumen Sumber Data (`doc_id` 0).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file: Option<crate::perpustakaan::FileSitasi>,
 }
 
 /// Yang dipakai tool selama satu giliran.
@@ -92,6 +95,8 @@ pub struct DocAccess {
     /// Hash sesi yang diperiksa lagi sebelum setiap tool yang membaca dokumen. Kosong untuk
     /// perintah terminal.
     pub session: Option<String>,
+    /// Docs resmi untuk page BC yang sedang dibuka di tab sebelah panel.
+    pub bc_page: Option<Arc<crate::docs_bc::BcPage>>,
 }
 
 impl DocAccess {
@@ -118,7 +123,7 @@ pub struct StepRecord {
     pub id: String,
     pub label: String,
     pub done: bool,
-    /// Tool gagal atau giliran berhenti sebelum tool selesai.
+    /// Tool gagal atau giliran gagal sebelum tool selesai.
     pub failed: bool,
 }
 
@@ -146,9 +151,9 @@ fn record_step(steps: &mut Vec<StepRecord>, step: StepRecord) {
     }
 }
 
-/// Langkah yang belum selesai saat giliran berhenti ditandai batal, supaya UI tidak
-/// menampilkan spinner selamanya.
-fn finish_pending(steps: &mut [StepRecord]) {
+/// Langkah yang belum selesai saat giliran gagal ditandai batal. Langkah giliran yang dihentikan
+/// user dibiarkan belum selesai; web menampilkannya sebagai dihentikan, bukan gagal.
+pub(crate) fn finish_pending(steps: &mut [StepRecord]) {
     for step in steps.iter_mut().filter(|s| !s.done) {
         step.label = format!("{} dibatalkan", step.label.trim_end_matches('…'));
         step.done = true;
@@ -207,7 +212,7 @@ fn list_tool() -> Value {
             "type": "object",
             "properties": {
                 "query": { "type": "string", "description": "Kata dari judul atau nama folder, semua kata harus ada; satu atau dua kata paling baik. Kosongkan untuk semua file." },
-                "source": { "type": "string", "description": "Nama sumber, misalnya Review. Kosongkan untuk semua sumber." },
+                "source": { "type": "string", "description": "Nama sumber, misalnya Review. Kosongkan untuk semua sumber biasa; sumber rujukan (docs resmi) hanya ikut kalau namanya diisi." },
                 "limit": { "type": "integer", "description": "Jumlah file, 1 sampai 50; bawaan 30" }
             }
         }
@@ -218,7 +223,7 @@ const FILE_TYPES: [&str; 6] = ["Excel", "PDF", "Word", "PowerPoint", "teks", "ga
 
 fn search_tool(docs: &DocAccess) -> Value {
     let names: Vec<&str> = readable_source_names(&docs.user, &docs.sources).collect();
-    let source_description = if names.is_empty() {
+    let mut source_description = if names.is_empty() {
         "Akun ini belum punya akses ke sumber dokumen.".into()
     } else {
         format!(
@@ -226,11 +231,23 @@ fn search_tool(docs: &DocAccess) -> Value {
             names.join(", ")
         )
     };
+    let reference: Vec<&str> = docs
+        .sources
+        .iter()
+        .filter(|s| s.rujukan && names.contains(&s.name.as_str()))
+        .map(|s| s.name.as_str())
+        .collect();
+    if !reference.is_empty() {
+        source_description.push_str(&format!(
+            " Sumber rujukan {} tidak ikut pencarian tanpa filter; isi namanya di sini untuk mencarinya.",
+            reference.join(", ")
+        ));
+    }
     json!({
         "type": "function",
         "strict": false,
         "name": "search_documents",
-        "description": "Cari isi, nama, atau path dokumen internal yang boleh diakses user. Potongan isi diberi nomor sitasi. File yang belum terbaca hanya membawa nama, lokasi, dan status. Pakai filter hanya jika pertanyaan menyebut sumber, jenis file, atau tahun tertentu. Pakai tanda kutip untuk frasa persis.",
+        "description": "Cari isi, nama, atau path dokumen internal yang boleh diakses user. Potongan isi diberi nomor sitasi. File yang belum terbaca hanya membawa nama, lokasi, dan status. Pakai filter hanya jika pertanyaan menyebut sumber, jenis file, atau tahun tertentu. Pakai tanda kutip untuk frasa persis. Hasilnya juga memuat File Saya: file pribadi yang pernah dilampirkan atau diupload user ini, dengan id untuk dibuka.",
         "parameters": {
             "type": "object",
             "properties": {
@@ -289,7 +306,6 @@ pub async fn run(
             Status::Failed
         });
         out.error = Some(reason);
-        finish_pending(&mut out.steps);
     }
     // Hanya potongan yang benar-benar dikutip yang ditampilkan sebagai sumber.
     let had_sources = !out.sources.is_empty();
@@ -320,6 +336,9 @@ pub async fn run(
     for (doc_id, area) in std::mem::take(&mut out.metadata_docs) {
         remember_document(&mut out.sources, doc_id, area);
     }
+    // Teks ikut nomor baru walau giliran berhenti di bawah, karena sumbernya sudah diurutkan.
+    let renumbered = answer != out.answer;
+    out.answer = answer;
     if !ctx.files.areas().is_empty() && ctx.files.recheck().await.is_err() {
         out.error = Some(ACCESS_CHANGED.into());
         return out;
@@ -327,8 +346,7 @@ pub async fn run(
     if out.error.as_deref() == Some(ACCESS_CHANGED) {
         return out;
     }
-    if answer != out.answer {
-        out.answer = answer;
+    if renumbered {
         let _ = events.send(Event::Answer(out.answer.clone())).await;
     }
     let shown: Vec<_> = out
@@ -627,69 +645,129 @@ fn renumber_parsed(
         .filter(|s| !s.evidence_only)
         .map(|s| s.n)
         .collect();
-    let mut order: HashMap<u32, u32> = HashMap::new();
-    let labels: HashSet<String> = parsed
-        .definitions
-        .into_iter()
-        .map(|(label, _)| label)
-        .collect();
-    let reserved: HashSet<u32> = labels
-        .iter()
-        .filter_map(|label| label.parse().ok())
-        .collect();
-    let mut next = 1;
-    let mut assign = |order: &mut HashMap<u32, u32>, n: u32| {
-        order.entry(n).or_insert_with(|| {
-            while reserved.contains(&next) {
-                next += 1;
-            }
-            let number = next;
-            next += 1;
-            number
-        });
-    };
+    let mut numbering = Numbering::new(&parsed.definitions);
     let mut edits = Vec::new();
     for (range, numbers) in parsed.groups {
         let cited: Vec<u32> = numbers.into_iter().filter(|n| known.contains(n)).collect();
         if !cited.is_empty() {
             for &n in &cited {
-                assign(&mut order, n);
+                numbering.assign(n);
             }
             edits.push((range, cited));
         }
     }
     sources.sort_by_key(|source| (!source.visible(), source.n));
     for s in &sources {
-        assign(&mut order, s.n);
+        numbering.assign(s.n);
     }
-    let mut text = String::with_capacity(answer.len());
-    let mut last = 0;
-    for (range, cited) in edits {
-        text.push_str(&answer[last..range.start]);
-        let mut shown: Vec<String> = Vec::new();
-        for n in cited {
-            let n = order[&n].to_string();
-            if !shown.contains(&n) {
-                shown.push(n);
-            }
+    numbering.apply(answer, sources, edits)
+}
+
+/// Nomor dokumen Sumber Data dulu dengan urutan tetap, lalu File Saya. Dipakai saat menyimpan
+/// jawaban: versi sebelum File Saya hanya mengenal dokumen dan mengurutkan ulang nomornya, jadi
+/// nomor dokumen tidak boleh bergeser ke nomor yang di teks dipakai File Saya. Versi ini
+/// mengurutkan ulang semuanya menurut kemunculan saat dibaca, jadi tampilannya tidak berubah.
+pub(crate) fn file_citations_last(
+    answer: &str,
+    mut sources: Vec<SourceRef>,
+) -> (String, Vec<SourceRef>) {
+    if sources.iter().all(|source| source.file.is_none()) {
+        return (answer.to_owned(), sources);
+    }
+    let parsed = markdown_citations(answer, None);
+    let known: HashSet<u32> = sources
+        .iter()
+        .filter(|s| !s.evidence_only)
+        .map(|s| s.n)
+        .collect();
+    let mut numbering = Numbering::new(&parsed.definitions);
+    sources.sort_by_key(|source| (source.file.is_some(), source.n));
+    for s in &sources {
+        numbering.assign(s.n);
+    }
+    let edits = parsed
+        .groups
+        .into_iter()
+        .filter_map(|(range, numbers)| {
+            let cited: Vec<u32> = numbers.into_iter().filter(|n| known.contains(n)).collect();
+            (!cited.is_empty()).then_some((range, cited))
+        })
+        .collect();
+    numbering.apply(answer, sources, edits)
+}
+
+/// Nomor sitasi baru untuk nomor lama, melewati angka yang dipakai label catatan kaki.
+struct Numbering {
+    order: HashMap<u32, u32>,
+    labels: HashSet<String>,
+    reserved: HashSet<u32>,
+    next: u32,
+}
+
+impl Numbering {
+    fn new(definitions: &[(String, usize)]) -> Self {
+        let labels: HashSet<String> = definitions.iter().map(|(label, _)| label.clone()).collect();
+        let reserved = labels
+            .iter()
+            .filter_map(|label| label.parse().ok())
+            .collect();
+        Self {
+            order: HashMap::new(),
+            labels,
+            reserved,
+            next: 1,
         }
-        let joined = shown.join(", ");
-        if joined.len() <= MAX_CITATION_LEN && !labels.contains(&joined) {
-            text.push_str(&format!("[{joined}]"));
-        } else {
-            // Kurung terpisah menghindari label gabungan dan batas panjang sitasi.
-            for n in &shown {
-                text.push_str(&format!("[{n}]"));
-            }
+    }
+
+    fn assign(&mut self, n: u32) {
+        if self.order.contains_key(&n) {
+            return;
         }
-        last = range.end;
+        while self.reserved.contains(&self.next) {
+            self.next += 1;
+        }
+        self.order.insert(n, self.next);
+        self.next += 1;
     }
-    text.push_str(&answer[last..]);
-    for s in &mut sources {
-        s.n = order[&s.n];
+
+    /// Menulis nomor baru ke `edits` (rentang sitasi dan nomor lama yang dikutip di sana) dan
+    /// ke setiap sumber, lalu mengurutkan sumbernya. Setiap nomor di `edits` dan sumber sudah
+    /// diberi nomor baru.
+    fn apply(
+        &self,
+        answer: &str,
+        mut sources: Vec<SourceRef>,
+        edits: Vec<(Range<usize>, Vec<u32>)>,
+    ) -> (String, Vec<SourceRef>) {
+        let mut text = String::with_capacity(answer.len());
+        let mut last = 0;
+        for (range, cited) in edits {
+            text.push_str(&answer[last..range.start]);
+            let mut shown: Vec<String> = Vec::new();
+            for n in cited {
+                let n = self.order[&n].to_string();
+                if !shown.contains(&n) {
+                    shown.push(n);
+                }
+            }
+            let joined = shown.join(", ");
+            if joined.len() <= MAX_CITATION_LEN && !self.labels.contains(&joined) {
+                text.push_str(&format!("[{joined}]"));
+            } else {
+                // Kurung terpisah menghindari label gabungan dan batas panjang sitasi.
+                for n in &shown {
+                    text.push_str(&format!("[{n}]"));
+                }
+            }
+            last = range.end;
+        }
+        text.push_str(&answer[last..]);
+        for s in &mut sources {
+            s.n = self.order[&s.n];
+        }
+        sources.sort_by_key(|s| s.n);
+        (text, sources)
     }
-    sources.sort_by_key(|s| s.n);
-    (text, sources)
 }
 
 /// Jeda terlama tanpa satu event pun dari model, termasuk saat berpikir.
@@ -746,6 +824,11 @@ async fn run_turn(
     let mut sent_photo_outputs: Vec<(usize, String)> = Vec::new();
     if let Some(snapshot) = page.as_mut().and_then(page::Turn::take_snapshot) {
         input.insert(input.len().saturating_sub(1), snapshot);
+    }
+    // Page BC di tab sebelah hanya berlaku untuk giliran ini, jadi tidak ikut riwayat.
+    if let Some(bc_page) = ctx.docs.as_ref().and_then(|docs| docs.bc_page.as_ref()) {
+        let note = json!({ "role": "user", "content": bc_page.note() });
+        input.insert(input.len().saturating_sub(1), note);
     }
 
     let mut budget = TOOL_OUTPUT_BUDGET;
@@ -928,7 +1011,13 @@ async fn run_turn(
             let new_sources = &out.sources[first_source..];
             if let Some(access) = ctx.files.access() {
                 let mut areas = access.areas.lock().unwrap();
-                areas.extend(new_sources.iter().map(|source| source.source.clone()));
+                // Sumber terbatas asal File Saya sudah dicatat saat dicari.
+                areas.extend(
+                    new_sources
+                        .iter()
+                        .filter(|source| source.file.is_none())
+                        .map(|source| source.source.clone()),
+                );
                 areas.extend(result.metadata_docs.iter().map(|(_, area)| area.clone()));
             }
             recheck_protected(ctx).await?;
@@ -940,29 +1029,36 @@ async fn run_turn(
                     trace.calculation(source);
                 }
             }
-            let status = if result.ok {
-                Status::Ok
-            } else if matches!(call.name.as_str(), "sorot" | "gulir" | "ambil_tabel")
+            // Aksi halaman yang putus karena browser pergi: langkahnya tetap belum selesai, bukan
+            // gagal, seperti hitung_xlsx di atas.
+            if !result.ok
+                && matches!(call.name.as_str(), "sorot" | "gulir" | "ambil_tabel")
                 && events.is_closed()
             {
-                Status::Stopped
+                trace.tool_result(&result.output, new_sources, Status::Stopped);
+                return Err(CLOSED.into());
+            }
+            let status = if result.ok {
+                Status::Ok
             } else {
                 Status::Failed
             };
             trace.tool_result(&result.output, new_sources, status);
             out.metadata_docs.extend(result.metadata_docs);
             budget = budget.saturating_sub(result.output.len());
-            if let Some(file) = &result.file {
-                out.files.push(file.clone());
-                send(events, Event::File(file.clone())).await?;
-            }
             let step = StepRecord {
                 id: call.id.clone(),
                 label: result.label,
                 done: true,
                 failed: !result.ok,
             };
+            // Dicatat sebelum event file, supaya file yang sudah tersimpan tidak menyisakan
+            // langkah yang belum selesai kalau browser pergi saat itu.
             record_step(&mut out.steps, step.clone());
+            if let Some(file) = &result.file {
+                out.files.push(file.clone());
+                send(events, Event::File(file.clone())).await?;
+            }
             send(events, Event::Step(step)).await?;
             let photos = images
                 .as_mut()
@@ -1480,14 +1576,23 @@ async fn search_documents(
     };
     let filtered =
         filters.source.is_some() || filters.file_type.is_some() || filters.year.is_some();
+    let searched = crate::config::searched_sources(&docs.sources, filters.source.as_deref());
+    // Docs resmi untuk page BC yang sedang dibuka didahulukan saat sumbernya dicari;
+    // kandidatnya diambil dua kali lipat supaya yang sedikit di bawah batas tetap bisa masuk.
+    let bc_page = docs.bc_page.as_deref().filter(|page| {
+        filters
+            .source
+            .as_deref()
+            .is_some_and(|source| page.covers(source))
+    });
     let text = crate::hybrid::chat(
         docs.semantic.as_deref(),
         docs.index.clone(),
         &docs.db,
         &docs.user,
-        &docs.sources,
+        &searched,
         query.clone(),
-        limit,
+        if bc_page.is_some() { limit * 2 } else { limit },
         filters.clone(),
     );
     let photos = async {
@@ -1497,21 +1602,62 @@ async fn search_documents(
             Vec::new()
         }
     };
-    let (hits, photos) = tokio::join!(text, photos);
-    let hits = match hits {
-        Ok(hits) => hits,
-        Err(e) => {
+    // Filter sumber hanya berlaku untuk Sumber Data, jadi File Saya tidak ikut.
+    let own_files = async {
+        if filters.source.is_some() {
+            Vec::new()
+        } else {
+            crate::perpustakaan::untuk_tool(&ctx.files, &query).await
+        }
+    };
+    let (hits, photos, own_files) = tokio::join!(text, photos, own_files);
+    // Catatan File Saya diambil dari anggaran hasil, supaya total keluaran tetap dalam batas.
+    let own_numbers = crate::perpustakaan::nomor_sitasi(&own_files, sources);
+    let own_note = if own_files.is_empty() {
+        String::new()
+    } else {
+        crate::perpustakaan::catatan_tool(&own_files, &own_numbers)
+    };
+    let (own_files, own_note) = if own_note.len() > budget / 2 {
+        (Vec::new(), String::new())
+    } else {
+        (own_files, own_note)
+    };
+    let hits = match (hits, bc_page) {
+        (Ok(hits), None) => hits,
+        (Ok(hits), Some(page)) => page.prefer(
+            hits,
+            |(_, doc)| page.contains(&doc.source, &doc.rel_path),
+            limit,
+        ),
+        (Err(e), _) => {
             tracing::error!("pencarian dokumen gagal: {e:#}");
             return ToolResult::failed("Pencarian dokumen sedang bermasalah.".into(), FAILED);
         }
+    };
+    let (own_files, own_note) = if crate::perpustakaan::catat_area(&ctx.files, &own_files).await {
+        crate::perpustakaan::tambah_sitasi(&own_files, &own_numbers, sources);
+        (own_files, own_note)
+    } else {
+        (Vec::new(), String::new())
     };
     let mut metadata_docs = Vec::new();
     let (mut output, shown) = if hits.is_empty() && !photos.is_empty() {
         ("Tidak ada potongan teks yang cocok.".to_owned(), 0)
     } else if filtered && hits.is_empty() {
+        // Tanpa filter source, sumber rujukan justru tidak ikut dicari.
+        let reference = filters
+            .source
+            .as_deref()
+            .is_some_and(|name| docs.sources.iter().any(|s| s.rujukan && s.name == name));
+        let hint = if reference {
+            "Sumber rujukan hanya dicari lewat filter source, jadi tetap isi namanya dan coba kata kunci lain (istilah Inggris, nama page atau field BC)."
+        } else {
+            "Coba cari tanpa filter."
+        };
         (
             format!(
-                "Tidak ada potongan dokumen yang cocok dengan {query:?} dan filter yang dipakai. Coba cari tanpa filter."
+                "Tidak ada potongan dokumen yang cocok dengan {query:?} dan filter yang dipakai. {hint}"
             ),
             0,
         )
@@ -1528,7 +1674,7 @@ async fn search_documents(
             &query,
             hits,
             sources,
-            budget.min(SEARCH_CHARS),
+            budget.saturating_sub(own_note.len()).min(SEARCH_CHARS),
             &mut metadata_docs,
             trace,
             &scan_labels,
@@ -1543,12 +1689,13 @@ async fn search_documents(
     if shown == 0 && photos.is_empty() {
         output.push_str(&access_note(&docs.user, &docs.sources));
     }
+    output.push_str(&own_note);
     let short: String = query.chars().take(60).collect();
     ToolResult {
         output,
         label: format!(
             "Dicari di dokumen: \"{short}\" ({} hasil)",
-            shown + photos.len()
+            shown + photos.len() + own_files.len()
         ),
         ok: true,
         file: None,
@@ -1644,8 +1791,8 @@ async fn list_documents(call: &ToolCall, ctx: &ToolContext, budget: usize) -> To
         limit,
         ..Default::default()
     };
-    let page = match documents::list(&docs.db, &docs.index, &docs.user, &docs.sources, filter).await
-    {
+    let listed = crate::config::searched_sources(&docs.sources, source.as_deref());
+    let page = match documents::list(&docs.db, &docs.index, &docs.user, &listed, filter).await {
         Ok(page) => page,
         Err(e) => {
             tracing::error!("daftar dokumen gagal: {e:#}");
@@ -1790,6 +1937,7 @@ fn file_date(millis: i64) -> String {
     }
 }
 
+/// Nama semua sumber yang boleh dibaca user ini, termasuk sumber rujukan.
 fn readable_source_names<'a>(
     user: &'a AuthUser,
     sources: &'a [crate::config::SourceConfig],
@@ -1970,6 +2118,7 @@ fn document_source(
         sheet,
         image: None,
         evidence_only: false,
+        file: None,
     }
 }
 
@@ -2016,11 +2165,12 @@ fn remember_document(sources: &mut Vec<SourceRef>, doc_id: i64, source: String) 
         sheet: None,
         image: None,
         evidence_only: true,
+        file: None,
     });
 }
 
 fn not_found_message() -> String {
-    "File tidak ditemukan di percakapan ini. Pakai id file dari riwayat.".into()
+    "File tidak ditemukan di percakapan ini atau di File Saya. Pakai id file dari riwayat atau dari hasil File Saya.".into()
 }
 
 async fn load_xlsx(store: &FileStore, id: &str) -> Result<(String, Value), String> {
@@ -2078,6 +2228,14 @@ async fn calculate_xlsx(
     if let Err(message) = options.validate() {
         return failed(message);
     }
+    // Nomor [n] File Saya dibuka seperti file_id.
+    let input = match input {
+        excel_calc::Input::Citation(number) => sources
+            .iter()
+            .find_map(|source| source.file.as_ref().filter(|_| source.n == number))
+            .map_or(input, |file| excel_calc::Input::File(file.id.clone())),
+        input => input,
+    };
     let save_as = options.simpan.clone();
     match attachments::with_excel_slot(async {
         let file_id = match input {
@@ -2696,6 +2854,7 @@ mod tests {
             sheet: None,
             image: None,
             evidence_only: false,
+            file: None,
         }
     }
 
@@ -2996,6 +3155,7 @@ mod tests {
                     email: "a@example.com".into(),
                     name: "A".into(),
                     departments: vec![],
+                    big_five: false,
                     role: crate::acl::Role::User,
                 },
                 sources: Arc::new(vec![
@@ -3003,14 +3163,29 @@ mod tests {
                         name: "Publik Uji".into(),
                         path: Default::default(),
                         visibility: crate::acl::Visibility::Umum,
+                        rujukan: false,
                     },
                     crate::config::SourceConfig {
                         name: "Rahasia Uji".into(),
                         path: Default::default(),
                         visibility: crate::acl::Visibility::Departemen(vec!["Review".into()]),
+                        rujukan: false,
+                    },
+                    crate::config::SourceConfig {
+                        name: "Docs Uji".into(),
+                        path: Default::default(),
+                        visibility: crate::acl::Visibility::Umum,
+                        rujukan: true,
+                    },
+                    crate::config::SourceConfig {
+                        name: "Docs Rahasia".into(),
+                        path: Default::default(),
+                        visibility: crate::acl::Visibility::Departemen(vec!["Review".into()]),
+                        rujukan: true,
                     },
                 ]),
                 session: None,
+                bc_page: None,
             }),
         };
         for tool in tools(&with, false, false).as_array().unwrap() {
@@ -3032,9 +3207,22 @@ mod tests {
         let props = &tool["parameters"]["properties"];
         assert_eq!(
             props["source"]["description"],
-            "Nama sumber yang bisa dipakai. Sumber yang boleh diakses: Publik Uji."
+            "Nama sumber yang bisa dipakai. Sumber yang boleh diakses: Publik Uji, Docs Uji. Sumber rujukan Docs Uji tidak ikut pencarian tanpa filter; isi namanya di sini untuk mencarinya."
         );
-        assert!(!tool.to_string().contains("Rahasia Uji"));
+        assert!(!tool.to_string().contains("Rahasia"));
+        // Sumber rujukan hanya ikut pencarian kalau dipilih lewat filter.
+        let sources = &with.docs.as_ref().unwrap().sources;
+        let searched = |chosen| {
+            crate::config::searched_sources(sources, chosen)
+                .into_iter()
+                .map(|s| s.name)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(searched(None), ["Publik Uji", "Rahasia Uji"]);
+        assert_eq!(
+            searched(Some("Docs Uji")),
+            ["Publik Uji", "Rahasia Uji", "Docs Uji"]
+        );
         assert_eq!(
             props["file_type"]["description"],
             "Jenis gambar/scan hanya mencakup file gambar. PDF hasil scan termasuk jenis PDF."

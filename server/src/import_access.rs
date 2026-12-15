@@ -966,6 +966,54 @@ mod tests {
         .unwrap();
     }
 
+    /// PPIC dan IT ditetapkan admin, bukan dari ARCHIVE. Impor ulang dengan peta lengkap hanya mengganti
+    /// departemen di peta, termasuk untuk akun tertaut yang absen dari ekspor.
+    #[tokio::test]
+    async fn a_reimport_keeps_manual_ppic_and_it_outside_the_map() {
+        let db = Db::open_in_memory().unwrap();
+        db.call(|c| {
+            c.execute_batch(
+                "INSERT INTO users (id,email,name,password_hash,status,department,created_at) VALUES
+                    (1,'ppic@example.test','A','','active','IT',0),
+                    (2,'absen@example.test','B','','active','PPIC',0);
+                 INSERT INTO user_departments VALUES (1,'PPIC'), (1,'Review'), (2,'Contoh');
+                 INSERT INTO microsoft_identities VALUES ('t','a',1), ('t','b',2);",
+            )?;
+            let mapping = BTreeMap::from([
+                ("REVIEW_APP".to_string(), "Review".to_string()),
+                ("PRODUCTION_APP".to_string(), "Operasional".to_string()),
+                ("EXAMPLE_AI".to_string(), "Contoh".to_string()),
+                (BIG_FIVE_APP.to_string(), acl::BIG_FIVE.to_string()),
+            ]);
+            let tx = c.transaction()?;
+            import(
+                &tx,
+                from_fixture(
+                    r#"{"users":[{"email":"ppic@example.test","apps":["PRODUCTION_APP","REPORTS_APP"],"banned":false}]}"#,
+                )?,
+                "example.test",
+                &mapping,
+                Options {
+                    apply: true,
+                    revoke_absent: true,
+                    confirm: true,
+                },
+            )?;
+            let read = |id: i64| {
+                tx.query_row(
+                    "SELECT departments FROM users_with_access WHERE id = ?1",
+                    [id],
+                    |r| access::from_row(r, 0),
+                )
+            };
+            assert_eq!(read(1)?, ["IT", "Operasional", "PPIC"]);
+            assert_eq!(read(2)?, ["PPIC"]);
+            Ok(())
+        })
+        .await
+        .unwrap();
+    }
+
     #[test]
     fn normalized_duplicate_records_deny_big_five_if_any_row_denies_or_bans() -> Result<()> {
         for (apps, banned) in [(vec![], false), (vec![BIG_FIVE_APP], true)] {
@@ -1135,23 +1183,23 @@ mod tests {
                  INSERT INTO imported_access VALUES ('staged-banned@example.test','[\"Review\"]');",
             )?;
             let mapping = BTreeMap::from([
-                ("Review_APP".to_string(), "Review".to_string()),
+                ("REVIEW_APP".to_string(), "Review".to_string()),
                 ("PRODUCTION_APP".to_string(), "Operasional".to_string()),
                 ("EXAMPLE_AI".to_string(), "Contoh".to_string()),
                 (BIG_FIVE_APP.to_string(), acl::BIG_FIVE.to_string()),
             ]);
             let export = || from_fixture(r#"{"users":[
-                {"email":"multi@example.test","apps":["Review_APP","REPORTS_APP","PRODUCTION_APP","EXAMPLE_AI"],"banned":false},
-                {"email":"Multi@EXAMPLE.TEST","apps":["PRODUCTION_APP","EXAMPLE_AI","Review_APP","REPORTS_APP"],"banned":false},
+                {"email":"multi@example.test","apps":["REVIEW_APP","REPORTS_APP","PRODUCTION_APP","EXAMPLE_AI"],"banned":false},
+                {"email":"Multi@EXAMPLE.TEST","apps":["PRODUCTION_APP","EXAMPLE_AI","REVIEW_APP","REPORTS_APP"],"banned":false},
                 {"email":"pending@example.test","apps":["EXAMPLE_AI"],"banned":false},
                 {"email":"disabled@example.test","apps":["PRODUCTION_APP"],"banned":false},
-                {"email":"banned@example.test","apps":["Review_APP"],"banned":true},
-                {"email":"BANNED@example.test","apps":["Review_APP"],"banned":true},
+                {"email":"banned@example.test","apps":["REVIEW_APP"],"banned":true},
+                {"email":"BANNED@example.test","apps":["REVIEW_APP"],"banned":true},
                 {"email":"new@example.test","apps":["EXAMPLE_AI"],"banned":false},
-                {"email":"staged-banned@example.test","apps":["Review_APP"],"banned":true},
+                {"email":"staged-banned@example.test","apps":["REVIEW_APP"],"banned":true},
                 {"email":"arsip@example.test","apps":[],"banned":false},
-                {"email":"archive@app.invalid","apps":["Review_APP"],"banned":false},
-                {"email":"lain@example.test.evil","apps":["Review_APP"],"banned":false}
+                {"email":"archive@app.invalid","apps":["REVIEW_APP"],"banned":false},
+                {"email":"lain@example.test.evil","apps":["REVIEW_APP"],"banned":false}
             ]}"#).unwrap();
             let expected = Counts {
                 matched: 4,

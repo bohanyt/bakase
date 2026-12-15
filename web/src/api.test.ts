@@ -54,10 +54,21 @@ test("pembaca pengganti dipakai dan stream dibatalkan begitu pembaca berhenti", 
   assert.deepEqual(await reader!.read(), { done: true, value: undefined });
 });
 
-test("pesan error memakai message dari server, atau kode aslinya", async () => {
+test("pesan error memakai message dari server, atau kalimat sesuai kode aslinya", async () => {
   assert.equal(await errorMessage(Response.json({ message: "Percakapan tidak ditemukan." }, { status: 404 })), "Percakapan tidak ditemukan.");
-  assert.equal(await errorMessage(new Response("<html>proxy</html>", { status: 502 })), "Server menjawab 502.");
-  assert.equal(await errorMessage(Response.json({ message: 7 }, { status: 500 })), "Server menjawab 500.");
+  // Halaman galat proxy saat slot dimulai ulang: bukan kode HTTP mentah.
+  for (const status of [502, 503, 504]) {
+    assert.equal(
+      await errorMessage(new Response("<html>proxy</html>", { status })),
+      "Bakase sedang dimulai ulang atau sibuk. Coba lagi sebentar lagi.",
+    );
+  }
+  assert.equal(
+    await errorMessage(Response.json({ message: 7 }, { status: 500 })),
+    "Ada galat di Bakase (kode 500). Coba lagi; kalau berulang, hubungi IT.",
+  );
+  assert.equal(await errorMessage(new Response("", { status: 429 })), "Terlalu banyak permintaan. Coba lagi sebentar lagi.");
+  assert.equal(await errorMessage(new Response("", { status: 404 })), "Permintaan gagal (kode 404). Coba lagi.");
   // Error yang dibungkus jadi 200: kode asli dari X-app-Status.
-  assert.equal(await errorMessage(new Response("", { headers: { "X-app-Status": "413" } })), "Server menjawab 413.");
+  assert.equal(await errorMessage(new Response("", { headers: { "X-app-Status": "413" } })), "File terlalu besar.");
 });

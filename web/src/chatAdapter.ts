@@ -3,7 +3,7 @@ import { ERROR_MODE, SESSION_CHECK_EVENT, UNAUTHORIZED_EVENT, errorMessage, read
 import { getJoke } from "./joke.ts";
 import type { AnswerMeta, ConversationSummary, FileRef, SourceRef, Step } from "./messages.ts";
 import { readPageAction } from "./pageAction.ts";
-import { answerPageAction, consumePageRefresh, livePage, releasePage, verifyPageRefresh } from "./pageBridge.ts";
+import { answerPageAction, consumePageRefresh, currentBcPage, livePage, releasePage, verifyPageRefresh } from "./pageBridge.ts";
 
 export type ChatHooks = {
   /** ID percakapan yang sedang dibuka, atau null untuk percakapan baru. */
@@ -70,6 +70,8 @@ export function createChatAdapter(hooks: ChatHooks) {
     async *run({ messages, abortSignal }) {
       const startedAt = Date.now();
       const { id: questionId, text: message, attachments } = lastUserMessage(messages);
+      // Page BC di tab sebelah panel, ditanyakan bersamaan dengan pengecekan halaman.
+      const bcPage = currentBcPage(abortSignal);
       const pageAttachments = new Set(messages.flatMap(
         (m) => (m.role === "user" && (m.metadata.custom as AnswerMeta | undefined)?.attachments?.map((file) => file.id)) || [],
       ));
@@ -79,6 +81,7 @@ export function createChatAdapter(hooks: ChatHooks) {
         const current = livePage(pageAttachments);
         if (!valid || current?.id !== page.id || current.refresh !== page.refresh) page = null;
       }
+      const bcPageNumber = await bcPage;
       const turnId = newTurnId();
       const previous = previousTurnId;
       previousTurnId = turnId;
@@ -98,6 +101,7 @@ export function createChatAdapter(hooks: ChatHooks) {
             text: page.refresh?.text,
             ambil_tabel: page.ambilTabel,
           },
+          bc_page: bcPageNumber ?? undefined,
         }),
         signal: abortSignal,
       }).catch((err: unknown) => {

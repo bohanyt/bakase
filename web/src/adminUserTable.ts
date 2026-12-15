@@ -7,6 +7,8 @@ export type AdminUserRow = {
   requested_department: string | null;
   department: string | null;
   departments?: string[];
+  /** Grant Big Five dari impor ARCHIVE. Bukan departemen dan tidak diubah di halaman admin. */
+  big_five: boolean;
   role: "user" | "admin";
   status: "pending" | "active" | "disabled";
 };
@@ -17,10 +19,10 @@ export const NO_ACCESS = "Tanpa akses khusus";
 
 export const COLUMNS = {
   name: { label: "Nama", size: 215, min: 106 },
-  email: { label: "Email", size: 245, min: 96 },
+  email: { label: "Email", size: 221, min: 96 },
   status: { label: "Status", size: 226, min: 170 },
-  access: { label: "Akses", size: 200, min: 105 },
-  role: { label: "Role", size: 96, min: 80 },
+  access: { label: "Akses", size: 240, min: 105 },
+  role: { label: "Role", size: 80, min: 64 },
   action: { label: "Aksi", size: 54, min: 54 },
 };
 export type UserColumn = keyof typeof COLUMNS;

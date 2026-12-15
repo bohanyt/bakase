@@ -65,7 +65,7 @@ pub(crate) fn tool() -> Value {
         "parameters": {
             "type": "object",
             "properties": {
-                "file_id": { "type": "string", "description": "Id file dari riwayat percakapan" },
+                "file_id": { "type": "string", "description": "Id file dari riwayat percakapan atau dari hasil File Saya" },
                 "sitasi": { "type": "integer", "description": "Nomor [n] dokumen Excel dari search_documents di giliran ini. Pakai angkanya saja." },
                 "sheet": { "type": "string", "description": "Nama sheet, atau '*' untuk semua. Kosong memilih sheet pertama jika ada SQL, atau ikhtisar workbook jika SQL juga kosong. Gunakan sheet atau sheets." },
                 "sheets": { "type": "array", "items": { "type": "string" }, "description": "Daftar nama sheet yang dihitung bersama. Dengan SQL, gunakan kolom sheet untuk nama asal baris." },

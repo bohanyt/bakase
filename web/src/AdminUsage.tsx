@@ -1,5 +1,7 @@
+import { ArrowDownIcon, ArrowUpIcon } from "@phosphor-icons/react";
 import { useEffect, useState } from "react";
 import { api, departmentList } from "./api";
+import { DEFAULT_SORT, nextSort, sortRows, type SortKey, type SourceRow } from "./usageTable";
 
 type Totals = {
   turns: number;
@@ -144,6 +146,72 @@ function DailyChart({ report, money }: { report: Report; money: (usd: number) =>
   );
 }
 
+const SOURCE_COLUMNS: { key: SortKey; label: string; num?: boolean }[] = [
+  { key: "label", label: "Sumber" },
+  { key: "department", label: "Departemen" },
+  { key: "turns", label: "Giliran", num: true },
+  { key: "input", label: "Input", num: true },
+  { key: "output", label: "Output", num: true },
+  { key: "cost", label: "Biaya", num: true },
+  { key: "share", label: "Bagian", num: true },
+];
+
+/** Pemakaian menurut sumber. Judul kolom mengurutkan; pemakaian bersama dan Total tetap di bawah.
+ * Total memakai `report.total`, sama dengan ringkasan di atas (embedding di luar total). */
+export function SourceTable({ rows, total, money }: { rows: SourceRow[]; total: Totals; money: (usd: number) => string }) {
+  const [sort, setSort] = useState(DEFAULT_SORT);
+  const share = (cost: number) => (total.cost_usd > 0 ? `${Math.round((cost / total.cost_usd) * 100)}%` : "–");
+  return (
+    <div className="table-wrap">
+      <table className="usage-sources">
+        <thead>
+          <tr>
+            {SOURCE_COLUMNS.map(({ key, label, num }) => {
+              const active = sort.key === key;
+              const Arrow = sort.desc ? ArrowDownIcon : ArrowUpIcon;
+              return (
+                <th key={key} className={num ? "num" : undefined} aria-sort={active ? (sort.desc ? "descending" : "ascending") : undefined}>
+                  <button type="button" className={`usage-sort${active ? " on" : ""}`} onClick={() => setSort(nextSort(sort, key))}>
+                    {label}
+                    {active && <Arrow size={12} weight="bold" aria-hidden="true" />}
+                  </button>
+                </th>
+              );
+            })}
+          </tr>
+        </thead>
+        <tbody>
+          {sortRows(rows, sort).map((row) => (
+            <tr key={row.key}>
+              <td>
+                <div>{row.label}</div>
+                {row.email && <div className="usage-email">{row.email}</div>}
+              </td>
+              <td>{row.department}</td>
+              <td className="num">{row.turns === null ? "–" : whole.format(row.turns)}</td>
+              <td className="num">{compact.format(row.input)}</td>
+              <td className="num">{row.output === null ? "–" : compact.format(row.output)}</td>
+              <td className="num">{money(row.cost)}</td>
+              <td className="num">{share(row.cost)}</td>
+            </tr>
+          ))}
+        </tbody>
+        <tfoot>
+          <tr>
+            <th scope="row">Total</th>
+            <td />
+            <td className="num">{whole.format(total.turns)}</td>
+            <td className="num">{compact.format(total.input)}</td>
+            <td className="num">{compact.format(total.output)}</td>
+            <td className="num">{money(total.cost_usd)}</td>
+            <td className="num">{total.cost_usd > 0 ? "100%" : "–"}</td>
+          </tr>
+        </tfoot>
+      </table>
+    </div>
+  );
+}
+
 export function AdminUsage() {
   const [month, setMonth] = useState<string | null>(null);
   const [report, setReport] = useState<Report | null>(null);
@@ -181,24 +249,31 @@ export function AdminUsage() {
   const money = (n: number) => (rate ? rupiah.format(n * rate.usd_idr) : usd(n));
   const t = report.total;
   const people = report.users.filter((u) => u.kind !== "tamu").length;
-  const rows: { key: string; label: string; email: string | null; department: string; totals: Totals }[] = report.users.map((u) => ({
+  const rows: SourceRow[] = report.users.map((u) => ({
     key: `${u.kind}-${u.user_id ?? "tamu"}`,
     label: userLabel(u),
     email: u.name ? u.email : null,
     department: u.kind === "tamu" ? "–" : (departmentList(u.departments, u.department).join(", ") || "Tanpa departemen"),
-    totals: u,
+    shared: false,
+    turns: u.turns,
+    input: u.input,
+    output: u.output,
+    cost: u.cost_usd,
   }));
   // Pemakaian bersama, bukan milik satu user.
   const shared: [string, string, Totals | null | undefined][] = [
     ["ingest_vision", "Baca scan dan foto (ingest)", report.ingest],
     ["label_scan", "Label scan", report.label_scan],
-    ["terminal", "Pas Building (perintah terminal)", report.terminal],
-    ["embed", "Embedding (lokal, tanpa biaya)", report.embed],
+    ["terminal", "Alat CLI (perintah terminal)", report.terminal],
+    ["embed", "Embedding (lokal, tanpa biaya, di luar total)", report.embed],
   ];
   for (const [key, label, totals] of shared) {
-    if (totals) rows.push({ key, label, email: null, department: "–", totals });
+    if (!totals) continue;
+    rows.push({
+      key, label, email: null, department: "–", shared: true, turns: null,
+      input: totals.input, output: key === "embed" ? null : totals.output, cost: totals.cost_usd,
+    });
   }
-  const sharedKeys = new Set(shared.map(([key]) => key));
   const cachedShare = t.input > 0 ? Math.round((t.cached / t.input) * 100) : 0;
   const unreported = t.requests - t.reported;
   // Bulan berjalan dan bulan yang sedang tampil selalu bisa dipilih, walau belum ada pemakaian.
@@ -206,6 +281,20 @@ export function AdminUsage() {
     ...new Set([currentMonth(), report.month, ...report.months.map((m) => m.period)]),
   ].sort((a, b) => b.localeCompare(a));
   const p = report.pricing;
+  const rateDay = rate?.source === "otomatis" && rate.date ? rateDate.format(utcDate(rate.date)) : null;
+  // Kurs ringkas di kanan atas; tarif dan asal kurs lengkap di tooltip.
+  const rateLine = rate
+    ? `Kurs ${rupiah.format(rate.usd_idr)} per USD · ${rateDay ?? "dari config"}`
+    : "Biaya dalam USD, kurs belum tersedia";
+  const tariff = [
+    `Tarif per 1 juta token: input ${usd(p.input_usd)}, cached ${usd(p.cached_input_usd)}, output ${usd(p.output_usd)}.`,
+    rate
+      ? rateDay
+        ? `Kurs 1 USD = ${rupiah.format(rate.usd_idr)} (kurs referensi ECB, ${rateDay}), diperbarui otomatis.`
+        : `Kurs 1 USD = ${rupiah.format(rate.usd_idr)} dari config, karena kurs otomatis belum berhasil diambil.`
+      : "Kurs USD-IDR belum tersedia, jadi biaya ditampilkan dalam USD.",
+    "Rupiah memakai kurs terbaru untuk semua tanggal.",
+  ].join(" ");
   // Bulan yang dipilih belum selesai dimuat; data di bawah masih bulan sebelumnya.
   const loading = !error && month !== null && month !== report.month;
 
@@ -228,6 +317,7 @@ export function AdminUsage() {
             {error} {retry}
           </span>
         )}
+        <span className="usage-rate" title={tariff}>{rateLine}</span>
       </div>
 
       <div className="usage-tiles">
@@ -289,39 +379,7 @@ export function AdminUsage() {
           </details>
 
           <h3 className="usage-h">Pemakaian menurut sumber</h3>
-          <div className="table-wrap">
-            <table>
-              <thead>
-                <tr>
-                  <th>Sumber</th>
-                  <th>Departemen</th>
-                  <th className="num">Giliran</th>
-                  <th className="num">Input</th>
-                  <th className="num">Output</th>
-                  <th className="num">Biaya</th>
-                  <th className="num">Bagian</th>
-                </tr>
-              </thead>
-              <tbody>
-                {rows.map(({ key, label, email, department, totals }) => (
-                  <tr key={key}>
-                    <td>
-                      <div>{label}</div>
-                      {email && <div className="muted small">{email}</div>}
-                    </td>
-                    <td>{department}</td>
-                    <td className="num">{sharedKeys.has(key) ? "–" : whole.format(totals.turns)}</td>
-                    <td className="num">{compact.format(totals.input)}</td>
-                    <td className="num">{key === "embed" ? "–" : compact.format(totals.output)}</td>
-                    <td className="num">{money(totals.cost_usd)}</td>
-                    <td className="num">
-                      {t.cost_usd > 0 ? `${Math.round((totals.cost_usd / t.cost_usd) * 100)}%` : "–"}
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
-          </div>
+          <SourceTable rows={rows} total={t} money={money} />
         </>
       )}
 
@@ -359,18 +417,11 @@ export function AdminUsage() {
         </>
       )}
 
-      <p className="muted small usage-note">
-        Tarif per 1 juta token: input {usd(p.input_usd)}, cached {usd(p.cached_input_usd)}, output{" "}
-        {usd(p.output_usd)}.{" "}
-        {rate
-          ? rate.source === "otomatis" && rate.date
-            ? `Kurs 1 USD = ${rupiah.format(rate.usd_idr)} (kurs referensi ECB, ${rateDate.format(utcDate(rate.date))}), diperbarui otomatis.`
-            : `Kurs 1 USD = ${rupiah.format(rate.usd_idr)} dari config, karena kurs otomatis belum berhasil diambil.`
-          : "Kurs USD-IDR belum tersedia, jadi biaya ditampilkan dalam USD."}{" "}
-        Rupiah memakai kurs terbaru untuk semua tanggal.
-        {unreported > 0 &&
-          ` ${whole.format(unreported)} permintaan terputus sebelum selesai; tokennya tidak dilaporkan Azure, jadi belum masuk biaya.`}
-      </p>
+      {unreported > 0 && (
+        <p className="muted small usage-note">
+          {whole.format(unreported)} permintaan terputus sebelum selesai; tokennya tidak dilaporkan Azure, jadi belum masuk biaya.
+        </p>
+      )}
     </div>
   );
 }

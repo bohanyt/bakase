@@ -5,6 +5,8 @@
 // Pesan hanya dikirim ke, dan diterima dari, origin extension yang terdaftar di server
 // (`[auth] extension_ids`). Halaman lain tidak bisa memasang Bakase di iframe (CSP
 // frame-ancestors), jadi tidak ada pihak lain yang bisa ikut menjawab.
+import { api, type AuthOptions } from "./api.ts";
+import { extensionUpdateAvailable } from "./extensionVersion.ts";
 import { allowedOrigin, readProgress, readReply, type PageRead } from "./pageRead.ts";
 import { pageActionTiming, readActionReply, readTableProgress, type ActionReply, type PageAction } from "./pageAction.ts";
 import { createPageSession, pageChanged, type LivePage } from "./pageSession.ts";
@@ -33,7 +35,7 @@ export function releasePage(page: LivePage) {
 
 /** Bakase dibuka di panel extension (iframe dengan `?panel=1`). */
 export function inPanel(): boolean {
-  if (window.parent === window) return false;
+  if (!window.parent || window.parent === window) return false;
   return new URLSearchParams(window.location.search).get("panel") === "1";
 }
 
@@ -46,8 +48,68 @@ export function panelOrigin(extensionIds: readonly string[]): string | null {
   return origin && allowedOrigin(origin, extensionIds) ? origin : null;
 }
 
+let originRequest: Promise<string | null> | null = null;
+
+/** `panelOrigin` dengan ID extension dari server, dicek sekali per halaman. */
+export function extensionOrigin(): Promise<string | null> {
+  originRequest ??= inPanel()
+    ? api<AuthOptions>("/api/auth/options").then(
+        (o) => panelOrigin(o.extension_ids ?? []),
+        () => null,
+      )
+    : Promise.resolve(null);
+  return originRequest;
+}
+
 function newId(): string {
   return typeof crypto.randomUUID === "function" ? crypto.randomUUID() : `${Date.now()}-${Math.random()}`;
+}
+
+/** Versi extension pertama yang menjawab nomor page BC. Versi lama tidak dikirimi permintaannya. */
+const BC_PAGE_VERSION = "0.6.0";
+/** Extension menjawab dari alamat tab saja; kalau lebih lama dari ini, pesan dikirim tanpa page. */
+const BC_PAGE_MS = 500;
+const MAX_BC_PAGE = 2_000_000_000;
+
+/** Nomor page dari balasan extension, kalau wajar. */
+export function readBcPage(value: unknown): number | null {
+  return typeof value === "number" && Number.isInteger(value) && value >= 1 && value <= MAX_BC_PAGE ? value : null;
+}
+
+/** Nomor page Business Central di tab yang sedang dibuka di samping panel, supaya Bakase
+ * mendahulukan docs resmi page itu. Extension hanya mengirim angkanya, bukan alamat tab. Di luar
+ * panel, dengan extension lama, atau kalau tab aktif bukan BC: null. */
+export async function currentBcPage(signal: AbortSignal): Promise<number | null> {
+  if (!inPanel() || extensionUpdateAvailable(new URLSearchParams(window.location.search).get("v"), BC_PAGE_VERSION)) {
+    return null;
+  }
+  const origin = await extensionOrigin();
+  if (!origin || signal.aborted) return null;
+  return askBcPage(origin, signal);
+}
+
+/** Menanyakan nomor page BC ke extension di `origin`. Null kalau tidak ada jawaban wajar dalam
+ * `timeoutMs` atau `signal` dibatalkan. */
+export function askBcPage(origin: string, signal: AbortSignal, timeoutMs = BC_PAGE_MS): Promise<number | null> {
+  if (signal.aborted) return Promise.resolve(null);
+  const id = newId();
+  return new Promise((resolve) => {
+    function finish(page: number | null) {
+      clearTimeout(timer);
+      signal.removeEventListener("abort", cancel);
+      window.removeEventListener("message", onMessage);
+      resolve(page);
+    }
+    const cancel = () => finish(null);
+    function onMessage(event: MessageEvent) {
+      if (event.source !== window.parent || event.origin !== origin) return;
+      if (event.data?.type === "app:page-bc-hasil" && event.data.id === id) finish(readBcPage(event.data.page));
+    }
+    const timer = setTimeout(cancel, timeoutMs);
+    signal.addEventListener("abort", cancel, { once: true });
+    window.addEventListener("message", onMessage);
+    window.parent.postMessage({ type: "app:page-bc", id }, origin);
+  });
 }
 
 export function verifyPageRefresh(page: LivePage, signal: AbortSignal): Promise<boolean> {

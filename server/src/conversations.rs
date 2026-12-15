@@ -52,9 +52,24 @@ pub struct StoredMessage {
     sources: Vec<SourceRef>,
     #[serde(skip)]
     areas: Provenance,
-    /// Jawaban berhenti sebelum selesai.
+    /// Jawaban terpotong karena gagal sebelum selesai.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     partial: bool,
+    /// Jawaban dihentikan user sebelum selesai.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    stopped: bool,
+}
+
+/// Cara jawaban berakhir, disimpan sebagai angka di kolom `partial`. Binary lama membaca kolom
+/// itu sebagai bool, jadi di sana jawaban yang dihentikan tampil sebagai jawaban terpotong.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Ending {
+    #[default]
+    Complete = 0,
+    /// Error model, tool, atau jaringan, atau server berhenti di tengah jawaban.
+    Cut = 1,
+    /// Browser menutup koneksi (Hentikan, tutup halaman, pesan berikutnya, atau jaringan putus).
+    Stopped = 2,
 }
 
 /// Bagian jawaban selain teks: ringkasan pemikiran dan langkah tool.
@@ -67,7 +82,7 @@ pub struct AnswerExtras {
     /// Potongan dokumen yang dikutip jawaban.
     pub sources: Vec<SourceRef>,
     pub(crate) areas: crate::acl::SourceAreas,
-    pub partial: bool,
+    pub ending: Ending,
 }
 
 #[derive(Serialize)]
@@ -165,7 +180,7 @@ pub fn title_from(message: &str) -> String {
 
 fn owned(c: &Connection, id: &str, user_id: i64) -> rusqlite::Result<Option<String>> {
     c.query_row(
-        "SELECT title FROM conversations WHERE id = ?1 AND user_id = ?2",
+        "SELECT title FROM conversations WHERE id = ?1 AND user_id = ?2 AND perpustakaan = 0",
         params![id, user_id],
         |r| r.get(0),
     )
@@ -185,7 +200,7 @@ pub async fn list(
         .call(move |c| {
             let mut stmt = c.prepare(
                 "SELECT id, title, updated_at FROM conversations
-                 WHERE user_id = ?1 ORDER BY updated_at DESC LIMIT ?2",
+                 WHERE user_id = ?1 AND perpustakaan = 0 ORDER BY updated_at DESC LIMIT ?2",
             )?;
             let rows = stmt
                 .query_map(params![user.id, LIST_LIMIT], |r| {
@@ -216,16 +231,19 @@ pub async fn get(
             let Some(title) = owned(c, &id, user_id)? else {
                 return Ok(None);
             };
-            let mut stmt = c.prepare(
+            let mut stmt = c.prepare(&format!(
                 "SELECT m.id, m.role, m.content, m.created_at, m.duration_ms, f.rating,
-                        m.reasoning, m.steps, m.sources, m.partial, m.source_areas, m.provenance_version
+                        m.reasoning, m.steps, m.sources, m.partial, m.source_areas, m.provenance_version,
+                        {}
                  FROM messages m
                  LEFT JOIN feedback f ON f.message_id = m.id AND f.user_id = ?2
                  WHERE m.conversation_id = ?1 ORDER BY m.id",
-            )?;
+                crate::perpustakaan::KOLOM_SITASI
+            ))?;
             let mut messages = stmt
                 .query_map(params![id, user_id], |r| {
-                    let (content, sources, areas) = stored_answer(r, 2, 8, 10)?;
+                    let (content, sources, areas) = stored_answer(r, 2, 8, 10, Some(12))?;
+                    let ending: i64 = r.get(9)?;
                     Ok(StoredMessage {
                         id: r.get(0)?,
                         role: r.get(1)?,
@@ -241,7 +259,8 @@ pub async fn get(
                             .unwrap_or_else(|| serde_json::json!([])),
                         sources,
                         areas,
-                        partial: r.get(9)?,
+                        partial: ending == Ending::Cut as i64,
+                        stopped: ending == Ending::Stopped as i64,
                     })
                 })?
                 .collect::<Result<Vec<_>, _>>()?;
@@ -460,7 +479,7 @@ pub async fn search(
                     SELECT 1 FROM messages m WHERE m.conversation_id=c.id AND m.content LIKE ?{p} ESCAPE '\'))")
             }).collect::<Vec<_>>().join(" AND ");
             let sql = format!("SELECT c.id,c.title,c.updated_at,{} FROM conversations c
-                WHERE c.user_id=?1 AND {word_clauses}
+                WHERE c.user_id=?1 AND c.perpustakaan=0 AND {word_clauses}
                 ORDER BY c.updated_at DESC,c.id LIMIT ?2 OFFSET ?3", mask("c.title", 4));
             let mut values: Vec<rusqlite::types::Value> = vec![user_id.into(), SEARCH_LIMIT.into(), offset.into()];
             values.extend(patterns.iter().cloned().map(Into::into));
@@ -477,7 +496,7 @@ pub async fn search(
             let values = candidates.iter().map(|row| &row.0).chain(patterns.iter());
             let mut stmt = c.prepare(&sql)?;
             let matches = stmt.query_map(rusqlite::params_from_iter(values), |r| {
-                let (content, sources, areas) = stored_answer(r, 1, 2, 4)?;
+                let (content, sources, areas) = stored_answer(r, 1, 2, 4, None)?;
                 Ok((r.get::<_, String>(0)?,content,sources,r.get::<_, u16>(3)?,areas))
             })?.collect::<rusqlite::Result<Vec<_>>>()?;
             Ok((candidates, matches))
@@ -533,7 +552,7 @@ pub async fn rename(
         .db
         .call(move |c| {
             Ok(c.execute(
-                "UPDATE conversations SET title = ?1 WHERE id = ?2 AND user_id = ?3",
+                "UPDATE conversations SET title = ?1 WHERE id = ?2 AND user_id = ?3 AND perpustakaan = 0",
                 params![title, id, user.id],
             )?)
         })
@@ -646,6 +665,7 @@ pub async fn begin_keyed_turn(
     let deployment = state.llm.deployment().to_owned();
     let file_reader = reader.clone();
     let sources = state.sources.clone();
+    let ada_lampiran = !attachment_ids.is_empty();
     let prepared = state
         .db
         .call(move |c| {
@@ -695,15 +715,17 @@ pub async fn begin_keyed_turn(
                 // bisa membacanya lagi dengan read_xlsx saat diminta mengubah. Pesan user
                 // yang membawa lampiran diberi catatan yang sama. Jawaban yang mengutip
                 // dokumen diberi daftar sumbernya, supaya nomor [n] tetap jelas.
-                let mut stmt = tx.prepare(
-                    "SELECT m.id, m.role, m.content, m.sources, m.partial, m.source_areas, m.provenance_version
+                let mut stmt = tx.prepare(&format!(
+                    "SELECT m.id, m.role, m.content, m.sources, m.partial, m.source_areas, m.provenance_version,
+                            {}
                      FROM messages m WHERE m.conversation_id = ?1 ORDER BY m.id",
-                )?;
+                    crate::perpustakaan::KOLOM_SITASI
+                ))?;
             let mut by_message = files_by_message(&tx, &id, Some(&mut sheet_notes), &file_reader, &sources)?;
                 stmt
                     .query_map(params![id], |r| {
-                        let (mut content, sources, areas) = stored_answer(r, 2, 3, 5)?;
-                        if r.get(4)? {
+                        let (mut content, sources, areas) = stored_answer(r, 2, 3, 5, Some(7))?;
+                        if r.get::<_, i64>(4)? != Ending::Complete as i64 {
                             content.push_str(PARTIAL_NOTE);
                         }
                         let message_id = r.get(0)?;
@@ -725,6 +747,9 @@ pub async fn begin_keyed_turn(
         })
         .await??;
     let (id, question_id, title, mut rows, sheet_notes, summary, trace) = prepared;
+    if ada_lampiran {
+        crate::perpustakaan::ada_lampiran_baru();
+    }
     let mut lists: Vec<_> = rows.iter_mut().map(|row| &mut row.4).collect();
     let revoked =
         keep_readable(state, Some(reader.clone()), &mut lists, history_deadline()).await?;
@@ -853,18 +878,33 @@ fn files_by_message(
     Ok(by_message)
 }
 
-/// Jawaban tersimpan dengan sumbernya. Jawaban lama dengan nomor sitasi yang loncat
-/// diurutkan seperti jawaban baru, sebelum sumber yang aksesnya dicabut dibuang, supaya
-/// nomornya tetap sama setelah itu.
+/// Jawaban tersimpan dengan sumbernya, termasuk File Saya dari `KOLOM_SITASI` di kolom
+/// `files`. Jawaban lama dengan nomor sitasi yang loncat diurutkan seperti jawaban baru, sebelum
+/// sumber yang aksesnya dicabut dibuang, supaya nomornya tetap sama setelah itu.
 fn stored_answer(
     row: &rusqlite::Row<'_>,
     content: usize,
     sources: usize,
     areas: usize,
+    files: Option<usize>,
 ) -> rusqlite::Result<(String, Vec<SourceRef>, Provenance)> {
     let content: String = row.get(content)?;
-    let (sources, provenance) = stored_evidence(row, sources, areas)?;
-    let (content, sources) = crate::agent::renumber_citations(&content, sources);
+    let (mut sources, provenance) = stored_evidence(row, sources, areas)?;
+    let readable_files = match files {
+        Some(idx) => {
+            let (files, readable) = crate::perpustakaan::baca_sitasi(row, idx)?;
+            sources.extend(files);
+            readable
+        }
+        None => Default::default(),
+    };
+    let (content, mut sources) = crate::agent::renumber_citations(&content, sources);
+    sources.retain(|source| {
+        source
+            .file
+            .as_ref()
+            .is_none_or(|file| readable_files.contains(&file.id))
+    });
     Ok((content, sources, provenance))
 }
 
@@ -915,10 +955,9 @@ fn acl_user(c: &Connection, user_id: i64) -> rusqlite::Result<Option<AuthUser>> 
                 id: user_id,
                 email: String::new(),
                 name: String::new(),
-                departments: crate::access::from_row(r, 1)?
-                    .into_iter()
-                    .filter(|department| !crate::acl::is_big_five(department))
-                    .collect(),
+                departments: crate::access::from_row(r, 1)?,
+                // Grant Big Five hanya ada di sesi Microsoft.
+                big_five: false,
                 role: crate::acl::Role::parse(&role).unwrap_or(crate::acl::Role::User),
             })
         },
@@ -1161,16 +1200,20 @@ async fn keep_readable(
     lists: &mut [&mut Vec<SourceRef>],
     deadline: tokio::time::Instant,
 ) -> anyhow::Result<Vec<HistoryAccess>> {
+    // File Saya sudah disaring menurut pemiliknya saat dibaca (`stored_answer`).
     let documents = lists
         .iter()
         .flat_map(|list| list.iter())
+        .filter(|source| source.file.is_none())
         .map(DocumentEvidence::from)
         .collect();
     let allowed = readable_evidence(state, user, &documents, deadline).await?;
     Ok(lists
         .iter_mut()
         .map(|list| {
-            let readable = |source: &SourceRef| allowed.contains(&DocumentEvidence::from(source));
+            let readable = |source: &SourceRef| {
+                source.file.is_some() || allowed.contains(&DocumentEvidence::from(source))
+            };
             let revoked_image = list
                 .iter()
                 .any(|source| source.image.is_some() && !readable(source));
@@ -1196,6 +1239,9 @@ fn sources_note(sources: &[SourceRef]) -> String {
     let list: Vec<String> = sources
         .iter()
         .map(|s| {
+            if let Some(file) = &s.file {
+                return format!("[{}] {} (File Saya, file id {})", s.n, s.title, file.id);
+            }
             let place = if let Some(sheet) = &s.sheet {
                 format!(", sheet {sheet}")
             } else {
@@ -1245,8 +1291,14 @@ pub async fn save_answer(
             .map(|source| source.source.clone()),
     );
     let areas = serde_json::to_string(&areas).ok()?;
-    let sources = (!extras.sources.is_empty())
-        .then(|| serde_json::to_string(&extras.sources).ok())
+    // File Saya disimpan terpisah (lihat `perpustakaan::FileSitasi`), dengan nomor sesudah
+    // semua dokumen.
+    let (content, sources) = crate::agent::file_citations_last(&content, extras.sources);
+    let (file_sources, sources): (Vec<_>, Vec<_>) = sources
+        .into_iter()
+        .partition(|source| source.file.is_some());
+    let sources = (!sources.is_empty())
+        .then(|| serde_json::to_string(&sources).ok())
         .flatten();
     let result = state
         .db
@@ -1256,10 +1308,11 @@ pub async fn save_answer(
             let n = tx.execute(
                 "INSERT INTO messages (conversation_id, role, content, created_at, duration_ms, reply_to, reasoning, steps, sources, partial, source_areas, provenance_version)
                  SELECT ?1, 'assistant', ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 1 WHERE EXISTS (SELECT 1 FROM conversations WHERE id = ?1)",
-                params![conversation_id, content, now, duration_ms, question_id, reasoning, steps, sources, extras.partial, areas],
+                params![conversation_id, content, now, duration_ms, question_id, reasoning, steps, sources, extras.ending as i64, areas],
             )?;
             let id = (n == 1).then(|| tx.last_insert_rowid());
             if let Some(message_id) = id {
+                crate::perpustakaan::simpan_sitasi(&tx, message_id, &file_sources)?;
                 for file_id in &extras_file_ids {
                     tx.execute(
                         "UPDATE files SET message_id = ?1 WHERE id = ?2 AND conversation_id = ?3",

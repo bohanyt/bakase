@@ -23,6 +23,7 @@ type Item = {
   message_id: number | null;
 };
 type List = { up: number; down: number; items: Item[] };
+export type FeedbackFilter = "all" | "down" | "up";
 
 const REASON_LABEL: Record<string, string> = {
   salah: "Salah",
@@ -46,11 +47,9 @@ function FeedbackItem({ f, onOpenChat }: { f: Item; onOpenChat: OpenChat }) {
   return (
     <li className="fb-item">
       <div className="fb-head">
-        {f.rating === "up" ? <ThumbsUpIcon size={16} className="up" /> : <ThumbsDownIcon size={16} className="down" />}
+        {f.rating === "up" ? <ThumbsUpIcon size={16} className="fb-rating" /> : <ThumbsDownIcon size={16} className="fb-rating" />}
         <span className="fb-who">{f.user_name}</span>
-        <span className={`pill ${f.user_role === "admin" ? "pill-pending" : "pill-disabled"}`}>
-          {f.user_role === "admin" ? "Admin" : "User"}
-        </span>
+        {f.user_role === "admin" && <span className="pill pill-pending">Admin</span>}
         {f.reason && <span className="pill pill-disabled">{REASON_LABEL[f.reason] ?? f.reason}</span>}
         <time className="fb-date" dateTime={new Date(f.created_at * 1000).toISOString()}>
           {fullDateTime(f.created_at)}
@@ -81,7 +80,7 @@ function FeedbackItem({ f, onOpenChat }: { f: Item; onOpenChat: OpenChat }) {
           </p>
         </details>
       ) : (
-        f.rating === "down" && <p className="muted small">Percakapan tidak dibagikan.</p>
+        f.rating === "down" && <p className="fb-comment muted small">Percakapan tidak dibagikan.</p>
       )}
     </li>
   );
@@ -90,6 +89,7 @@ function FeedbackItem({ f, onOpenChat }: { f: Item; onOpenChat: OpenChat }) {
 export function AdminFeedback({ onOpenChat }: { onOpenChat: OpenChat }) {
   const [list, setList] = useState<List | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [filter, setFilter] = useState<FeedbackFilter>("all");
 
   useEffect(() => {
     api<List>("/api/admin/feedback").then(setList, (err) =>
@@ -99,25 +99,48 @@ export function AdminFeedback({ onOpenChat }: { onOpenChat: OpenChat }) {
 
   if (error) return <p className="form-error">{error}</p>;
   if (!list) return <p className="muted">Memuat…</p>;
+  return <FeedbackPanel list={list} filter={filter} onFilter={setFilter} onOpenChat={onOpenChat} />;
+}
+
+/** Ringkasan satu baris (total dari server), saringan Semua/Kurang/Bagus atas feedback yang dimuat
+ * (paling banyak 200 terbaru), dan daftarnya. */
+export function FeedbackPanel({ list, filter, onFilter, onOpenChat }: {
+  list: List;
+  filter: FeedbackFilter;
+  onFilter: (filter: FeedbackFilter) => void;
+  onOpenChat: OpenChat;
+}) {
   const total = list.up + list.down;
+  const shown = filter === "all" ? list.items : list.items.filter((f) => f.rating === filter);
+  // Tanpa angka: jumlahnya sudah ada di ringkasan, dan daftar yang dimuat bisa terpotong 200.
+  const choices: [FeedbackFilter, string][] = [["all", "Semua"], ["down", "Kurang"], ["up", "Bagus"]];
 
   return (
     <div className="fb-admin">
-      <div className="fb-stats">
-        <div className="stat">
-          <ThumbsUpIcon size={18} /> <strong>{list.up}</strong> bagus
-        </div>
-        <div className="stat">
-          <ThumbsDownIcon size={18} /> <strong>{list.down}</strong> kurang
-        </div>
-        {total > 0 && <div className="stat muted">{Math.round((list.up / total) * 100)}% puas</div>}
+      <div className="fb-summary">
+        <p>
+          {total > 0 && <><strong>{Math.round((list.up / total) * 100)}% puas</strong> · </>}
+          {list.up} bagus · {list.down} kurang
+        </p>
+        {list.items.length > 0 && (
+          <div className="fb-filter" role="group" aria-label="Saring feedback">
+            {choices.map(([id, label]) => (
+              <button key={id} type="button" className="chip" aria-pressed={filter === id} onClick={() => onFilter(id)}>{label}</button>
+            ))}
+          </div>
+        )}
       </div>
       {list.items.length === 0 && <p className="muted">Belum ada feedback.</p>}
-      <ul className="fb-list">
-        {list.items.map((f) => (
-          <FeedbackItem key={f.id} f={f} onOpenChat={onOpenChat} />
-        ))}
-      </ul>
+      {list.items.length > 0 && shown.length === 0 && (
+        <p className="muted">{filter === "down" ? "Belum ada feedback kurang." : "Belum ada feedback bagus."}</p>
+      )}
+      {shown.length > 0 && (
+        <ul className="fb-list">
+          {shown.map((f) => (
+            <FeedbackItem key={f.id} f={f} onOpenChat={onOpenChat} />
+          ))}
+        </ul>
+      )}
     </div>
   );
 }

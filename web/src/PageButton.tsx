@@ -1,22 +1,8 @@
 import { BrowserIcon, SpinnerGapIcon } from "@phosphor-icons/react";
 import { useEffect, useRef, useState } from "react";
-import { api, type AuthOptions } from "./api";
 import type { AttachmentDraft } from "./attachmentDraft";
-import { inPanel, panelOrigin, requestPage } from "./pageBridge";
+import { extensionOrigin, requestPage } from "./pageBridge";
 import { pageFiles } from "./pageRead";
-
-let originRequest: Promise<string | null> | null = null;
-
-/** Origin extension kalau Bakase dibuka di panelnya, dicek sekali per halaman. */
-function loadOrigin(): Promise<string | null> {
-  originRequest ??= inPanel()
-    ? api<AuthOptions>("/api/auth/options").then(
-        (o) => panelOrigin(o.extension_ids ?? []),
-        () => null,
-      )
-    : Promise.resolve(null);
-  return originRequest;
-}
 
 /** Tombol "Baca halaman" di kotak tanya, hanya di panel extension. Isi tab yang sedang
  * dibuka masuk sebagai lampiran, jadi user bisa melihat dan menghapusnya sebelum mengirim. */
@@ -40,7 +26,7 @@ export function PageButton({
 
   useEffect(() => {
     alive.current = true;
-    loadOrigin().then((o) => alive.current && setOrigin(o));
+    extensionOrigin().then((o) => alive.current && setOrigin(o));
     return () => {
       alive.current = false;
     };

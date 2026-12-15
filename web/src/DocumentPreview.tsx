@@ -1,10 +1,11 @@
 import { CaretLeftIcon, CaretRightIcon, DownloadSimpleIcon } from "@phosphor-icons/react";
 import { useEffect, useRef, useState } from "react";
 import { api } from "./api";
-import { attentionStatus, isSourceImage, sourcePreviewText, statusNote, type DocumentItem } from "./documents";
+import { attentionStatus, isSourceImage, referenceNote, rowDate, sourcePreviewText, statusNote, type DocumentItem } from "./documents";
 import { FileIcon } from "./FileIcon";
 import { PreviewPanel } from "./FilePreview";
-import { ChunkText, DocumentText } from "./SourcePreview";
+import { kindLabel } from "./messages";
+import { ChunkText, DocumentText, LearnAction, ReferenceNote } from "./SourcePreview";
 import { isOfficeKind } from "./officeFrame";
 import { OfficePreview } from "./OfficePreview";
 import { ImagePreview, PdfPreview } from "./OriginalPreview";
@@ -15,6 +16,10 @@ type ChunkPage = {
   from: number;
   limit: number;
   chunks: { chunk_id: string; page: number | null; text: string }[];
+  /** Halaman Microsoft Learn untuk docs resmi Business Central. */
+  tautan?: string | null;
+  /** Dokumen dari sumber rujukan (docs resmi), perlu atribusi CC BY. */
+  rujukan?: boolean;
 };
 
 /** File Excel yang bisa dibaca pratinjau per sheet di server (sama dengan `is_excel`). */
@@ -74,7 +79,15 @@ export function DocumentPreview({
     pageTexts.set(chunk.page, previous ? `${previous}\n\n${chunk.text}` : chunk.text);
   }
   const imageText = data?.chunks.map((c) => c.text).join("\n\n");
+  const subtitle = [
+    kindLabel(doc.kind),
+    EXCEL_KINDS.has(doc.kind) ? (doc.sheet_count ? doc.sheet_count + " sheet" : "") : doc.kind === "pdf" && doc.pages > 0 ? doc.pages + " halaman" : "",
+    [doc.source, doc.folder].filter(Boolean).join(" / "),
+    rowDate(doc)?.text ?? "",
+  ].filter(Boolean).join(" · ");
   const status = attentionStatus(doc.status);
+  const reference = referenceNote(data?.rujukan, data?.tautan);
+  const learn = reference?.learn;
   const pageSize = data?.limit ?? 20;
   const shown = data?.chunks.length ?? 0;
   // Halaman berikutnya sedang dimuat (belum gagal): tombol menunggu.
@@ -147,6 +160,7 @@ export function DocumentPreview({
         <p className="preview-note">
           {doc.status === "archive"
             ? "Ini teks hasil baca ARCHIVE, karena Bakase tidak bisa membaca file ini sendiri. Tampilan aslinya ada di file asli."
+            : reference ? <ReferenceNote learn={reference.learn} />
             : "Ini teks yang dibaca Bakase dari file ini. Tampilan aslinya ada di file asli."}
         </p>
       )}
@@ -157,13 +171,17 @@ export function DocumentPreview({
     <PreviewPanel
       title={doc.display_title}
       titleHint={doc.title}
+      subtitle={subtitle}
       icon={<FileIcon kind={doc.kind} size={22} />}
       actions={
-        doc.available && (
-          <a className="text-btn" href={url} download aria-label={`Unduh asli ${doc.display_title}`}>
-            <DownloadSimpleIcon size={16} /> Unduh asli
-          </a>
-        )
+        <>
+          {learn && <LearnAction href={learn} title={doc.display_title} />}
+          {doc.available && (
+            <a className="icon-btn" href={url} download aria-label={`Unduh asli ${doc.display_title}`} title="Unduh asli">
+              <DownloadSimpleIcon size={18} />
+            </a>
+          )}
+        </>
       }
       width={width}
       overlay={overlay}

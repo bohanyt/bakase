@@ -648,3 +648,29 @@ test("injeksi fokus yang tidak pernah selesai tidak menahan unduhan Excel", asyn
   assert.equal(page.file.bytes.byteLength, 4);
   assert.equal(page.focus, "");
 });
+
+test("panel hanya membalas nomor page Business Central dari alamat tab aktif", async () => {
+  const panel = fixture();
+  const ask = async (url: string) => {
+    panel.connection.setTabUrl(url);
+    const answer = panel.next("app:page-bc-hasil", "bc");
+    panel.send({ type: "app:page-bc", id: "bc" });
+    return (await answer).page;
+  };
+  assert.equal(await ask("https://businesscentral.dynamics.com/tenant-uji/Production/?company=Uji&page=9305&dc=0"), 9305);
+  assert.equal(await ask("https://businesscentral.dynamics.com/?page=21"), 21);
+  // BC on-premise: memuat company, atau path instance web client bawaan saat company bawaan dipakai.
+  assert.equal(await ask("http://bc-uji.local:8080/BC/?company=Uji&page=99000815"), 99000815);
+  assert.equal(await ask("https://bc-uji.local/BC250/?page=21&dc=0"), 21);
+  assert.equal(await ask("https://bc-uji.local/bc?page=22"), 22);
+  // `page=` di situs lain biasanya nomor halaman daftar.
+  assert.equal(await ask("https://contoh.test/berita?page=3"), null);
+  assert.equal(await ask("https://contoh.test/bcx/?page=3"), null);
+  assert.equal(await ask("https://contoh.test/arsip/BC/?page=3"), null);
+  assert.equal(await ask("https://contoh.test/?page=21&next=businesscentral.dynamics.com"), null);
+  assert.equal(await ask("https://businesscentral.dynamics.com.contoh.test/?page=21"), null);
+  for (const page of ["abc", "0", "021", "3000000000", ""]) {
+    assert.equal(await ask(`https://businesscentral.dynamics.com/?company=Uji&page=${page}`), null, page);
+  }
+  assert.equal(await ask("edge://extensions/?company=Uji&page=21"), null);
+});

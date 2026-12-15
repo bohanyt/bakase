@@ -1,14 +1,21 @@
 import { useLayoutEffect, useRef, type ReactNode } from "react";
 
-function positionPopover(popover: HTMLElement, anchor: HTMLElement, alignRight = false) {
-  const margin = 8;
+const MARGIN = 8;
+
+function positionPopover(popover: HTMLElement, anchor: HTMLElement, alignRight = false, row?: Element | null) {
   const { left, right, top, bottom } = anchor.getBoundingClientRect();
   const { clientWidth, clientHeight } = document.documentElement;
   const start = alignRight ? right - popover.offsetWidth : left;
-  popover.style.left = Math.max(margin, Math.min(start, clientWidth - popover.offsetWidth - margin)) + "px";
-  popover.style.top = (bottom + popover.offsetHeight + margin < clientHeight
+  popover.style.left = Math.max(MARGIN, Math.min(start, clientWidth - popover.offsetWidth - MARGIN)) + "px";
+  if (row) {
+    const below = row.getBoundingClientRect().bottom + 4;
+    popover.style.top = below + "px";
+    popover.style.maxHeight = Math.max(0, clientHeight - below - MARGIN) + "px";
+    return;
+  }
+  popover.style.top = (bottom + popover.offsetHeight + MARGIN < clientHeight
     ? bottom + 4
-    : Math.max(margin, top - popover.offsetHeight - 4)) + "px";
+    : Math.max(MARGIN, top - popover.offsetHeight - 4)) + "px";
 }
 
 export function UserTextTip({ anchor }: { anchor: HTMLElement }) {
@@ -20,27 +27,39 @@ export function UserTextTip({ anchor }: { anchor: HTMLElement }) {
   }, [anchor]);
   return <div ref={ref} popover="manual" className="user-table-popover user-table-tip" aria-hidden="true">{anchor.textContent}</div>;
 }
-export function UserPopover({ id, anchor, label, menu, onClose, children }: {
+export function UserPopover({ id, anchor, label, menu, onRoom, onClose, children }: {
   id: string;
   anchor: HTMLButtonElement;
   label: string;
   menu?: boolean;
+  /** Ada: popover selalu dibuka di bawah baris tabel dan ikut bergeser saat tabel digulir; fungsi ini
+   * diminta menggeser tabel naik sebanyak `lack` piksel kalau ruang di bawah baris kurang. */
+  onRoom?: (row: HTMLElement, lack: number) => void;
   onClose: () => void;
   children: ReactNode;
 }) {
   const ref = useRef<HTMLDivElement>(null);
   useLayoutEffect(() => {
     const popover = ref.current!;
-    const position = () => positionPopover(popover, anchor, menu);
+    const row = onRoom ? anchor.closest("tr") : null;
+    const position = () => positionPopover(popover, anchor, menu, row);
     if (!popover.matches(":popover-open")) {
       anchor.focus({ preventScroll: true });
       popover.showPopover({ source: anchor });
+      if (row) {
+        const lack = row.getBoundingClientRect().bottom + 4 + popover.offsetHeight + MARGIN - document.documentElement.clientHeight;
+        if (lack > 0) onRoom!(row, lack);
+      }
     }
     position();
     popover.querySelector<HTMLElement>("input:enabled, button:enabled")?.focus({ preventScroll: true });
     window.addEventListener("resize", position);
-    return () => window.removeEventListener("resize", position);
-  }, [anchor, menu]);
+    if (row) document.addEventListener("scroll", position, true);
+    return () => {
+      window.removeEventListener("resize", position);
+      document.removeEventListener("scroll", position, true);
+    };
+  }, [anchor, menu, onRoom]);
 
   return (
     <div
@@ -65,47 +84,5 @@ export function UserPopover({ id, anchor, label, menu, onClose, children }: {
     >
       {children}
     </div>
-  );
-}
-
-export type UserConfirmation = {
-  anchor: HTMLElement;
-  title: string;
-  description: string;
-  label: string;
-  run: () => void;
-};
-
-export function UserConfirm({ confirmation, onClose }: { confirmation: UserConfirmation; onClose: () => void }) {
-  const dialog = useRef<HTMLDialogElement>(null);
-  useLayoutEffect(() => {
-    const element = dialog.current!;
-    if (!element.open) {
-      confirmation.anchor.focus({ preventScroll: true });
-      element.showModal();
-    }
-  }, [confirmation.anchor]);
-
-  return (
-    <dialog
-      ref={dialog}
-      className="user-table-confirm"
-      aria-label={confirmation.title}
-      onClose={(event) => {
-        const accepted = event.currentTarget.returnValue === "ok";
-        onClose();
-        confirmation.anchor.focus({ preventScroll: true });
-        if (accepted) confirmation.run();
-      }}
-    >
-      <form method="dialog">
-        <h3>{confirmation.title}</h3>
-        <p>{confirmation.description}</p>
-        <div className="user-table-pop-actions">
-          <button value="cancel" autoFocus>Batal</button>
-          <button className="user-table-strong" value="ok">{confirmation.label}</button>
-        </div>
-      </form>
-    </dialog>
   );
 }

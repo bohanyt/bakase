@@ -413,6 +413,7 @@ visibility = { type = "admin" }
         id: 1,
         email: "uji@example.test".into(),
         name: "Uji".into(),
+        big_five: false,
         role: Role::User,
         departments: vec!["Operasional".into()],
     };
@@ -708,7 +709,7 @@ visibility = { type = "departemen", departments = ["Review"] }
     evidence["image"]["evidence_only"] = json!(true);
     db.call(move |c| {
         c.execute(
-            "INSERT INTO conversations VALUES ('uji-gambar', ?, 'Temuan uji', 0, 0)",
+            "INSERT INTO conversations (id, user_id, title, created_at, updated_at) VALUES ('uji-gambar', ?, 'Temuan uji', 0, 0)",
             [user_id],
         )?;
         c.execute(
@@ -851,6 +852,7 @@ async fn mock_vision_with_images(
         id: user_id,
         email: "uji@example.test".into(),
         name: "Uji".into(),
+        big_five: false,
         role: Role::User,
         departments: vec!["Review".into()],
     };
@@ -866,6 +868,7 @@ async fn mock_vision_with_images(
             sources: state.sources.clone(),
             user: user.clone(),
             session: None,
+            bc_page: None,
         }),
     };
     let page_request = serde_json::from_value(json!({

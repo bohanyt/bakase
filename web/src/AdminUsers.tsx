@@ -1,19 +1,20 @@
 import {
   ArrowDownIcon, ArrowsDownUpIcon, ArrowLeftIcon, ArrowRightIcon, ArrowUpIcon, CaretDownIcon,
-  CaretLeftIcon, CaretRightIcon, DotsThreeIcon, MagnifyingGlassIcon,
+  CaretLeftIcon, CaretRightIcon, DotsThreeIcon, LockSimpleIcon, MagnifyingGlassIcon,
 } from "@phosphor-icons/react";
 import {
   functionalUpdate, getCoreRowModel, getPaginationRowModel, getSortedRowModel, useReactTable,
   type ColumnDef, type Header, type PaginationState, type SortingState,
 } from "@tanstack/react-table";
-import { useEffect, useId, useMemo, useRef, useState, type MouseEvent } from "react";
-import { UserConfirm, UserPopover, UserTextTip, type UserConfirmation } from "./AdminUserOverlays";
+import { useCallback, useEffect, useId, useMemo, useRef, useState, type MouseEvent } from "react";
+import { UserPopover, UserTextTip } from "./AdminUserOverlays";
 import {
   accessText, accessUpdate, accesses, approvalUpdate, COLUMNS, compareUserText, DEFAULT_LAYOUT,
   filterUsers, loadUserLayout, matchesAccess, MAX_WIDTH, moveColumn, NO_ACCESS, NO_FILTERS, ROLE_LABEL,
   sameAccess, saveUserLayout, STATUS_LABEL, type AdminUserRow, type UserColumn, type UserFilters,
 } from "./adminUserTable";
-import { api, type AuthOptions, type User } from "./api";
+import { api, ARCHIVE_ACCESS, type AuthOptions, type User } from "./api";
+import { ConfirmDialog, type Confirmation } from "./ConfirmDialog";
 import "./AdminUsers.css";
 
 const EMPTY: AdminUserRow[] = [];
@@ -80,6 +81,19 @@ function ColumnGrip({ header, id, maximum, onFit }: {
   );
 }
 
+/** Tepi bawah judul kolom yang menempel; baris di atasnya tertutup judul. */
+function headBottom(scroll: HTMLElement) {
+  const head = scroll.querySelector("th");
+  return head ? head.getBoundingClientRect().bottom : scroll.getBoundingClientRect().top;
+}
+
+function rowVisible(scroll: HTMLElement, anchor: HTMLElement) {
+  const row = anchor.closest("tr");
+  if (!row?.isConnected) return false;
+  const { top, bottom } = row.getBoundingClientRect();
+  return bottom > headBottom(scroll) && top < scroll.getBoundingClientRect().top + scroll.clientTop + scroll.clientHeight;
+}
+
 export function AdminUsers({ me }: { me: User }) {
   const [rows, setRows] = useState<AdminUserRow[] | null>(null);
   const [departments, setDepartments] = useState<string[]>([]);
@@ -90,7 +104,7 @@ export function AdminUsers({ me }: { me: User }) {
   const [tip, setTip] = useState<HTMLElement | null>(null);
   const [overlay, setOverlay] = useState<Overlay | null>(null);
   const [selected, setSelected] = useState<string[]>([]);
-  const [confirmation, setConfirmation] = useState<UserConfirmation | null>(null);
+  const [confirmation, setConfirmation] = useState<Confirmation | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [notice, setNotice] = useState("");
@@ -204,7 +218,7 @@ export function AdminUsers({ me }: { me: User }) {
       case "name": return (
         <div className="user-table-person">
           <Clip>{r.name}</Clip>
-          {me.id === r.id && <span className="user-table-self">Anda</span>}
+          {me.id === r.id && <span className="user-table-self">kamu</span>}
         </div>
       );
       case "status": return (
@@ -234,38 +248,20 @@ export function AdminUsers({ me }: { me: User }) {
           type="button"
           className="user-table-access user-table-flat"
           disabled={busy}
-          aria-label={`Ubah akses ${r.name}: ${accessText(r)}`}
+          aria-label={`Ubah akses ${r.name}: ${accessText(r)}${r.big_five ? `, akses dari ARCHIVE: ${ARCHIVE_ACCESS}` : ""}`}
           {...overlayAttributes("edit", r.id)}
           onClick={(event) => openRow(event, "edit", r)}
         >
           <Clip className={accesses(r).length ? "" : "user-table-quiet"}>{accessText(r)}</Clip>
+          {r.big_five && (
+            <span className="user-table-archive" title={`Akses dari ARCHIVE: ${ARCHIVE_ACCESS}`}>
+              <LockSimpleIcon size={12} aria-hidden="true" />{ARCHIVE_ACCESS}
+            </span>
+          )}
           <CaretDownIcon size={12} aria-hidden="true" />
         </button>
       );
-      case "role": return (
-        <select
-          className="user-table-role"
-          aria-label={`Role ${r.name}`}
-          title={me.id === r.id ? "Role akun sendiri tidak dapat diubah." : undefined}
-          disabled={me.id === r.id || busy}
-          value={r.role}
-          onChange={(event) => {
-            const anchor = event.currentTarget;
-            const role = anchor.value;
-            anchor.value = r.role;
-            const run = () => void mutate(r, anchor, "Role disimpan.", { role });
-            if (role === "admin") {
-              setConfirmation({
-                anchor, run, title: "Jadikan Admin?", label: "Jadikan Admin",
-                description: `${r.name} akan bisa mengelola akun dan akses user lain.`,
-              });
-            } else run();
-          }}
-        >
-          <option value="user">User</option>
-          <option value="admin">Admin</option>
-        </select>
-      );
+      case "role": return ROLE_LABEL[r.role];
       case "action": return (
         <button
           type="button"
@@ -343,9 +339,15 @@ export function AdminUsers({ me }: { me: User }) {
 
   function autoSize(id: UserColumn, header: Header<AdminUserRow, unknown>) {
     const context = document.createElement("canvas").getContext("2d");
-    if (!context) return;
-    context.font = `600 14px ${getComputedStyle(scroller.current!).fontFamily}`;
+    const element = scroller.current;
+    if (!context || !element) return;
+    // Diukur dengan huruf tabel yang sebenarnya (token ukuran), bukan angka tetap. Isi diukur tebal
+    // supaya tetap ada sisa ruang.
+    const head = getComputedStyle(element.querySelector(`th[data-column="${id}"]`) ?? element);
+    const cell = getComputedStyle(element.querySelector(`td[data-column="${id}"]`) ?? element);
+    context.font = `${head.fontWeight} ${head.fontSize} ${head.fontFamily}`;
     let width = context.measureText(COLUMNS[id].label).width + 44;
+    context.font = `600 ${cell.fontSize} ${cell.fontFamily}`;
     for (const row of all) {
       const value = String(header.column.accessorFn?.(row, 0) ?? "");
       const extra = id === "status" && row.status === "pending" ? " Setujui Minta " + (row.requested_department ?? "") : "";
@@ -357,18 +359,34 @@ export function AdminUsers({ me }: { me: User }) {
     }));
   }
 
+  // Ubah akses dibuka di bawah baris: tabel digeser naik secukupnya, tanpa menyembunyikan baris itu di
+  // balik judul kolom. Baris paling bawah diberi ruang tambahan selama popover terbuka.
+  const makeRoom = useCallback((row: HTMLElement, lack: number) => {
+    const element = scroller.current;
+    if (!element) return;
+    const shift = Math.min(lack, row.getBoundingClientRect().top - headBottom(element));
+    if (shift <= 0) return;
+    // Tabel bisa lebih pendek dari wadahnya; ruang tambahan dihitung dari tinggi tabel, bukan scrollHeight.
+    const room = element.scrollTop + shift + element.clientHeight - (element.querySelector("table")?.offsetHeight ?? 0);
+    if (room > 0) element.style.paddingBottom = Math.ceil(room) + "px";
+    element.scrollTop += shift;
+  }, []);
+  useEffect(() => {
+    if (overlay?.kind !== "edit" && scroller.current?.style.paddingBottom) scroller.current.style.paddingBottom = "";
+  }, [overlay]);
+
   function closeOverlay() {
     if (!overlay) return;
     setOverlay(null);
     overlay.anchor.focus({ preventScroll: true });
   }
 
-  function confirmAction(overlay: RowOverlay, action: "disable" | "password" | "enable") {
+  function confirmAction(overlay: RowOverlay, action: "disable" | "password" | "enable" | "admin" | "user") {
     const { row, anchor } = overlay;
     setOverlay(null);
     const position = {
       disable: {
-        title: "Nonaktifkan user?", label: "Nonaktifkan",
+        title: "Nonaktifkan user?", label: "Nonaktifkan", danger: true,
         description: `${row.name} akan kehilangan akses dan tidak bisa masuk lagi.`,
         run: () => void mutate(row, anchor, "User dinonaktifkan.", { status: "disabled" }),
       },
@@ -381,6 +399,16 @@ export function AdminUsers({ me }: { me: User }) {
         title: "Aktifkan kembali user?", label: "Aktifkan kembali",
         description: `${row.name} bisa masuk kembali dengan akses yang ditetapkan.`,
         run: () => void mutate(row, anchor, "User diaktifkan kembali.", approvalUpdate({ ...row, requested_department: null })),
+      },
+      admin: {
+        title: "Jadikan admin?", label: "Jadikan admin",
+        description: `${row.name} akan bisa mengelola akun dan akses user lain.`,
+        run: () => void mutate(row, anchor, "Role disimpan.", { role: "admin" }),
+      },
+      user: {
+        title: "Jadikan user biasa?", label: "Jadikan user",
+        description: `${row.name} tidak bisa lagi membuka halaman Admin.`,
+        run: () => void mutate(row, anchor, "Role disimpan.", { role: "user" }),
       },
     }[action];
     setConfirmation({ anchor, ...position });
@@ -421,8 +449,9 @@ export function AdminUsers({ me }: { me: User }) {
           return (
             <button key={kind} type="button" className="user-table-filter" data-active={!!values.length || undefined}
               {...overlayAttributes(kind)} onClick={(event) => open(event, kind)}>
-              {kind === "status" ? "+ Status" : "+ Akses"}
+              {kind === "status" ? "Status" : "Akses"}
               {!!values.length && <span title={values.join(", ")}> · {values.join(", ")}</span>}
+              <CaretDownIcon size={12} aria-hidden="true" />
             </button>
           );
         })}
@@ -446,9 +475,12 @@ export function AdminUsers({ me }: { me: User }) {
             setTip(null);
           }
         }}
-        onScroll={() => {
+        onScroll={(event) => {
           setTip(null);
-          if (overlay && "row" in overlay) setOverlay(null);
+          // Ubah akses ikut bergeser bersama barisnya dan baru ditutup saat baris itu hilang dari tabel.
+          if (overlay?.kind === "edit" ? !rowVisible(event.currentTarget, overlay.anchor) : overlay && "row" in overlay) {
+            setOverlay(null);
+          }
         }}>
         <table aria-label="Daftar user" style={{ width: table.getTotalSize() }}>
           <colgroup>
@@ -520,7 +552,7 @@ export function AdminUsers({ me }: { me: User }) {
         <UserPopover key={overlay.kind + ("row" in overlay ? overlay.row.id : "")} id={overlayId} anchor={overlay.anchor}
           label={overlay.kind === "layout" ? "Kolom terlihat" : overlay.kind === "status" ? "Status" :
             overlay.kind === "access" ? "Akses" : overlay.kind === "edit" ? "Ubah akses" : "row" in overlay ? `Aksi ${overlay.row.name}` : "Aksi user"}
-          menu={overlay.kind === "menu"} onClose={() => setOverlay((current) => current === overlay ? null : current)}>
+          menu={overlay.kind === "menu"} onRoom={overlay.kind === "edit" ? makeRoom : undefined} onClose={() => setOverlay((current) => current === overlay ? null : current)}>
           {(overlay.kind === "status" || overlay.kind === "access") && (() => {
             const isStatus = overlay.kind === "status";
             const choices = isStatus ? statusChoices : accessChoices.map((id): [string, string] => [id, id || NO_ACCESS]);
@@ -604,16 +636,26 @@ export function AdminUsers({ me }: { me: User }) {
               <div className="user-table-checks">
                 {[...new Set([...departments, ...accesses(overlay.row)])].map((department) => (
                   <label key={department}>
-                    <input type="checkbox" checked={selected.includes(department)} disabled={busy || department === "Big Five"}
+                    <input type="checkbox" checked={selected.includes(department)} disabled={busy}
                       onChange={(event) => {
                         const checked = event.target.checked;
                         const single = overlay.row.departments === undefined;
                         setSelected((current) => checked ? single ? [department] : [...current, department] : current.filter((d) => d !== department));
                       }} />
-                    {department === "Big Five" ? "Big Five (dari ARCHIVE)" : department}
+                    {department}
                   </label>
                 ))}
               </div>
+              {overlay.row.big_five && (
+                <div className="user-table-archive-block">
+                  <small>Dari ARCHIVE, diubah lewat impor ARCHIVE</small>
+                  <label>
+                    <input type="checkbox" checked readOnly disabled />
+                    {ARCHIVE_ACCESS}
+                    <LockSimpleIcon size={12} aria-hidden="true" />
+                  </label>
+                </div>
+              )}
               <div className="user-table-pop-actions">
                 <button type="button" disabled={busy} onClick={closeOverlay}>Batal</button>
                 <button type="submit" className="user-table-strong" disabled={busy || sameAccess(accesses(overlay.row), selected)}>Simpan</button>
@@ -622,6 +664,11 @@ export function AdminUsers({ me }: { me: User }) {
           )}
           {overlay.kind === "menu" && (
             <>
+              <button type="button" className="user-table-flat" disabled={overlay.row.id === me.id}
+                title={overlay.row.id === me.id ? "Role akun sendiri tidak dapat diubah." : undefined}
+                onClick={() => confirmAction(overlay, overlay.row.role === "admin" ? "user" : "admin")}>
+                {overlay.row.role === "admin" ? "Jadikan user" : "Jadikan admin"}
+              </button>
               <button type="button" className="user-table-flat" onClick={() => confirmAction(overlay, "password")}>Reset password</button>
               {overlay.row.status === "disabled" && overlay.row.id !== me.id ? (
                 <button type="button" className="user-table-flat" onClick={() => confirmAction(overlay, "enable")}>Aktifkan kembali</button>
@@ -633,7 +680,7 @@ export function AdminUsers({ me }: { me: User }) {
           )}
         </UserPopover>
       )}
-      {confirmation && <UserConfirm confirmation={confirmation} onClose={() => setConfirmation(null)} />}
+      {confirmation && <ConfirmDialog confirmation={confirmation} onClose={() => setConfirmation(null)} />}
     </section>
   );
 }

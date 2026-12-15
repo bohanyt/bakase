@@ -58,3 +58,69 @@ test("kabar progres yang tidak pernah berhenti tetap dibatasi 10 menit", async (
   }
   await rejected;
 });
+
+const bcId = "a".repeat(32);
+const bcExtension = `chrome-extension://${bcId}`;
+const bcReply = (data: unknown, from = bcExtension) => {
+  for (const listener of [...listeners]) listener({ source: parent, origin: from, data });
+};
+const bcAsked = () => {
+  const message = sent.at(-1) as { type: string; id: string };
+  assert.equal(message.type, "app:page-bc");
+  return message.id;
+};
+
+test("page BC: hanya balasan extension dengan id yang sama dan angka wajar yang dipakai", async () => {
+  const { askBcPage, readBcPage } = await import("./pageBridge.ts");
+  const ask = (answer: (id: string) => void) => {
+    const asking = askBcPage(bcExtension, new AbortController().signal);
+    answer(bcAsked());
+    return asking;
+  };
+  assert.equal(await ask((asked) => {
+    bcReply({ type: "app:page-bc-hasil", id: "lain", page: 1 });
+    bcReply({ type: "app:page-bc-hasil", id: asked, page: 2 }, origin);
+    bcReply({ type: "app:page-bc-hasil", id: asked, page: 9305 });
+  }), 9305);
+  assert.equal(await ask((asked) => bcReply({ type: "app:page-bc-hasil", id: asked, page: "9305" })), null);
+  assert.equal(await ask((asked) => bcReply({ type: "app:page-bc-hasil", id: asked, page: null })), null);
+  assert.deepEqual([1, 2_000_000_000, 0, 2_000_000_001, 1.5, -3, Number.NaN].map(readBcPage),
+    [1, 2_000_000_000, null, null, null, null, null]);
+});
+
+test("page BC: dibatalkan atau tanpa jawaban 0,5 detik berarti tanpa page, dan listener dilepas", async (t) => {
+  const { askBcPage } = await import("./pageBridge.ts");
+  const before = listeners.size;
+  const stop = new AbortController();
+  const stopped = askBcPage(bcExtension, stop.signal);
+  stop.abort();
+  assert.equal(await stopped, null);
+  assert.equal(listeners.size, before);
+
+  t.mock.timers.enable({ apis: ["setTimeout"] });
+  const silent = askBcPage(bcExtension, new AbortController().signal);
+  const asked = bcAsked();
+  t.mock.timers.tick(499);
+  assert.equal(listeners.size, before + 1);
+  t.mock.timers.tick(1);
+  assert.equal(await silent, null);
+  assert.equal(listeners.size, before);
+  bcReply({ type: "app:page-bc-hasil", id: asked, page: 21 });
+});
+
+test("page BC hanya ditanyakan di panel dengan extension 0.6.0 ke atas", async (t) => {
+  const { currentBcPage, extensionOrigin } = await import("./pageBridge.ts");
+  const win = (globalThis as unknown as { window: { location?: unknown } }).window;
+  t.mock.method(globalThis, "fetch", async () => Response.json({ extension_ids: [bcId] }));
+  const before = sent.length;
+  win.location = { search: "?panel=1&v=0.5.8", ancestorOrigins: [bcExtension] };
+  assert.equal(await currentBcPage(new AbortController().signal), null);
+  assert.equal(sent.length, before, "extension lama tidak ditanya");
+
+  win.location = { search: "?panel=1&v=0.6.0", ancestorOrigins: [bcExtension] };
+  const asking = currentBcPage(new AbortController().signal);
+  // currentBcPage menunggu janji origin yang sama lebih dulu, jadi pertanyaannya sudah terkirim di sini.
+  assert.equal(await extensionOrigin(), bcExtension);
+  bcReply({ type: "app:page-bc-hasil", id: bcAsked(), page: 9305 });
+  assert.equal(await asking, 9305);
+});

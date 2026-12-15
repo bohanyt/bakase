@@ -1,6 +1,6 @@
 //! Operasi VM yang dijalankan langsung dari cmd.exe atau Task Scheduler.
 
-mod backup;
+pub(crate) mod backup;
 mod slot;
 
 use std::ffi::OsStr;
@@ -37,8 +37,8 @@ impl Slot {
 
     fn name(self) -> &'static str {
         match self {
-            Self::A => "APPHub-A",
-            Self::B => "APPHub-B",
+            Self::A => "Bakase-A",
+            Self::B => "Bakase-B",
         }
     }
 

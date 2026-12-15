@@ -1,6 +1,7 @@
-import { PuzzlePieceIcon, QuestionIcon, SidebarSimpleIcon, WhatsappLogoIcon, XIcon } from "@phosphor-icons/react";
+import { PuzzlePieceIcon, QuestionIcon, SidebarSimpleIcon, SparkleIcon, WhatsappLogoIcon, XIcon } from "@phosphor-icons/react";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { nextRoll, ROLL_ROUNDS, rollDelay, START } from "./helpRoll";
+import type { InfoPembuka } from "./InfoUpdate";
 import { currentBrowser, type Browser } from "./installBrowser";
 import { SupportLink } from "./SupportLink";
 import "./HelpMenu.css";
@@ -47,14 +48,19 @@ function HelpGlyph({ whatsapp, canInstall }: { whatsapp: boolean; canInstall: bo
   );
 }
 
-export function HelpMenu({ whatsapp, canInstall, onInstall }: {
+/** Menu Bantuan di kanan atas. Info Update selalu ada untuk membuka lagi popupnya, jadi menu ini
+ * selalu tampil untuk user yang masuk. Ikonnya tetap hanya menggulir WhatsApp IT dan pasang
+ * extension. */
+export function HelpMenu({ whatsapp, canInstall, onInstall, onInfoUpdate }: {
   whatsapp?: string | null;
   canInstall: boolean;
   onInstall: () => void;
+  /** Membuka popup Info Update di bawah tombol Bantuan; fokus kembali ke tombol itu saat popup
+   * ditutup. */
+  onInfoUpdate: (pembuka: InfoPembuka) => void;
 }) {
   const trigger = useRef<HTMLButtonElement>(null);
   const menu = useRef<HTMLDivElement>(null);
-  if (!whatsapp && !canInstall) return null;
   return (
     <>
       <button ref={trigger} type="button" className="icon-btn help-trigger" aria-label="Bantuan" popoverTarget="help-menu">
@@ -71,6 +77,15 @@ export function HelpMenu({ whatsapp, canInstall, onInstall }: {
           if (event.newState === "open") event.currentTarget.querySelector<HTMLElement>("button, a")?.focus();
         }}
       >
+        <button type="button" onClick={() => {
+          menu.current?.hidePopover();
+          trigger.current?.focus();
+          onInfoUpdate({ anchor: trigger.current, tempat: "bawah", returnFocus: trigger.current });
+        }}>
+          <SparkleIcon size={20} />
+          <span>Info Update<small>Yang baru di Bakase, 30 hari terakhir</small></span>
+        </button>
+        {(canInstall || whatsapp) && <hr />}
         {canInstall && (
           <button type="button" onClick={() => {
             menu.current?.hidePopover();

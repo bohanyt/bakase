@@ -59,6 +59,8 @@ export function mermaidOptions(theme: Theme): MermaidOptions {
   const root = getComputedStyle(document.documentElement);
   const v = (name: string) => root.getPropertyValue(name).trim();
   const base = parseFloat(root.fontSize);
+  // Token --fs-* dalam rem; diagram butuh px.
+  const fs = (token: string) => `${parseFloat(v(token)) * base}px`;
   const card = v("--side");
   const faint = v("--faint");
   return {
@@ -71,7 +73,7 @@ export function mermaidOptions(theme: Theme): MermaidOptions {
       themeVariables: {
         darkMode: theme === "dark",
         fontFamily: root.fontFamily,
-        fontSize: `${base * 0.9}px`,
+        fontSize: fs("--fs-13"),
         background: card,
         mainBkg: v("--hover"),
         primaryColor: v("--hover"),
@@ -90,7 +92,7 @@ export function mermaidOptions(theme: Theme): MermaidOptions {
         ".node rect { rx: 10px; ry: 10px; }",
         ".node rect, .node polygon, .node path { stroke-width: 1px; }",
         ".flowchart-link { stroke-width: 1.25px; }",
-        `.edgeLabel, .edgeLabel p, .edgeLabel span { font-size: ${base * 0.77}px; color: ${faint}; fill: ${faint}; background: ${card}; }`,
+        `.edgeLabel, .edgeLabel p, .edgeLabel span { font-size: ${fs("--fs-12")}; color: ${faint}; fill: ${faint}; background: ${card}; }`,
       ].join(" "),
     },
   };

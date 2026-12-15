@@ -2,7 +2,7 @@ import { DownloadSimpleIcon, XIcon } from "@phosphor-icons/react";
 import { Fragment, useEffect, useState } from "react";
 import { api } from "./api";
 import { FileIcon } from "./FileIcon";
-import type { FileRef } from "./messages";
+import { formatSize, kindLabel, type FileRef } from "./messages";
 import { isImageKind } from "./attachment";
 import { isOfficeKind } from "./officeFrame";
 import { OfficePreview } from "./OfficePreview";
@@ -151,10 +151,11 @@ function SlidePreview({ slides }: { slides: Slide[] }) {
   );
 }
 
-/** Kerangka panel kanan: judul, tombol aksi, tombol tutup, lalu isinya. */
+/** Kerangka panel kanan: judul dan keterangan, tombol aksi, tombol tutup, lalu isinya. */
 export function PreviewPanel({
   title,
   titleHint = title,
+  subtitle,
   icon,
   actions,
   width,
@@ -164,6 +165,8 @@ export function PreviewPanel({
 }: {
   title: string;
   titleHint?: string;
+  /** Baris kedua kepala: jenis, jumlah sheet atau halaman, folder, tanggal. */
+  subtitle?: string;
   icon: React.ReactNode;
   actions?: React.ReactNode;
   /** Lebar hasil tarikan pembatas; null berarti lebar bawaan. */
@@ -181,11 +184,14 @@ export function PreviewPanel({
     >
       <header className="preview-head">
         {icon}
-        <span className="preview-title" title={titleHint}>
-          {title}
+        <span className="preview-heading">
+          <span className="preview-title" title={titleHint}>
+            {title}
+          </span>
+          {subtitle && <span className="preview-sub" title={subtitle}>{subtitle}</span>}
         </span>
         {actions}
-        <button type="button" className="icon-btn" aria-label="Tutup preview" onClick={onClose}>
+        <button type="button" className="icon-btn" aria-label="Tutup preview" title="Tutup" onClick={onClose}>
           <XIcon size={18} />
         </button>
       </header>
@@ -225,10 +231,11 @@ export function FilePreview({
   return (
     <PreviewPanel
       title={file.name}
+      subtitle={[kindLabel(file.kind), formatSize(file.size)].join(" · ")}
       icon={<FileIcon kind={file.kind} size={22} />}
       actions={
-        <a className="text-btn" href={`/api/files/${file.id}`} download>
-          <DownloadSimpleIcon size={16} /> Unduh
+        <a className="icon-btn" href={`/api/files/${file.id}`} download aria-label={`Unduh ${file.name}`} title="Unduh">
+          <DownloadSimpleIcon size={18} />
         </a>
       }
       width={width}

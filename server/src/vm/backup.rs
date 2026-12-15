@@ -27,8 +27,18 @@ use super::{
 };
 
 const SHARED_STORAGE: &str = r"D:\Backup\app";
-const TASK: &str = r"\Bakase Backup DB";
+const BACKUP_TASK: ToolsTask = ToolsTask {
+    name: r"\Bakase Backup DB",
+    label: "backup",
+    mutex: r"Global\BakaseBackupTask",
+    schedule: "<ScheduleByDay><DaysInterval>1</DaysInterval></ScheduleByDay>",
+    at: "02:00:00",
+    limit: "PT30M",
+    principal: "Backup",
+};
 const TASK_NOT_FOUND: i32 = 0x8007_0002u32 as i32;
+/// Binary di `tools` dipakai task terjadwal yang sedang jalan.
+const TOOLS_BUSY: &str = "binary tools sedang dipakai task terjadwal (backup malam 02.00 atau docs-bc Minggu 03.30), ulangi deploy nanti";
 const TOOLS_RETRY_INTERVAL: Duration = Duration::from_secs(10);
 const TOOLS_RETRY_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 const TASK_NON_ASCII: &str = "argumen atau path task backup memuat karakter non-ASCII. Daftarkan task secara manual di Task Scheduler";
@@ -131,7 +141,7 @@ impl Backup {
         let local = self.hub.join("backup/harian");
         let log = local.join("backup.log");
         let result = (|| {
-            let _lock = Mutex::lock(r"Global\APPHubBackupDB", "backup lain sedang jalan")?;
+            let _lock = Mutex::lock(r"Global\BakaseBackupDB", "backup lain sedang jalan")?;
             fs::create_dir_all(&local).context("gagal menyiapkan folder backup")?;
             clean_temps(&local).context("gagal membersihkan file sementara backup")?;
             let slot = select_slot(&self.hub, Slot::state).context("gagal memilih slot backup")?;
@@ -362,7 +372,27 @@ fn volume_guid(path: &Path) -> Result<String> {
     Ok(guid.to_ascii_lowercase())
 }
 
-fn task_arg(path: &Path) -> String {
+/// Task terjadwal yang menjalankan binary operasional di `tools` dengan akun Administrator
+/// lewat S4U, tanpa menyimpan password: backup harian dan docs-bc mingguan.
+pub(crate) struct ToolsTask {
+    pub(crate) name: &'static str,
+    /// Nama untuk pesan, misalnya "backup".
+    pub(crate) label: &'static str,
+    /// Mutex global selama pemasangan.
+    pub(crate) mutex: &'static str,
+    /// Elemen jadwal di dalam `CalendarTrigger`.
+    pub(crate) schedule: &'static str,
+    /// Jam mulai lokal, `HH:MM:SS`.
+    pub(crate) at: &'static str,
+    /// Batas waktu satu run, format durasi XML.
+    pub(crate) limit: &'static str,
+    /// Id principal dan context aksi.
+    pub(crate) principal: &'static str,
+}
+
+/// Satu argumen task sebagai teks berkutip yang diurai sama oleh `CommandLineToArgvW`, termasuk
+/// path yang berakhir garis miring terbalik.
+pub(crate) fn task_arg(path: &Path) -> String {
     let text = path.to_string_lossy();
     let trailing = text.len() - text.trim_end_matches('\\').len();
     format!("\"{text}{}\"", "\\".repeat(trailing))
@@ -384,20 +414,43 @@ fn task_xml(exe: &Path, account: &str, backup: &Backup, start: &str) -> Result<S
             .all(|path| path.as_os_str().is_ascii()),
         "{TASK_NON_ASCII}"
     );
+    Ok(tools_task_xml(
+        &BACKUP_TASK,
+        exe,
+        account,
+        &task_args(backup),
+        start,
+    ))
+}
+
+/// XML Task Scheduler untuk `task` yang menjalankan `exe args`.
+pub(crate) fn tools_task_xml(
+    task: &ToolsTask,
+    exe: &Path,
+    account: &str,
+    args: &str,
+    start: &str,
+) -> String {
     let exe = escape(exe.to_string_lossy());
     let account = escape(account);
-    let args = escape(task_args(backup));
-    Ok(format!(
+    let args = escape(args);
+    let ToolsTask {
+        schedule,
+        limit,
+        principal,
+        ..
+    } = task;
+    format!(
         r#"<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.3" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
   <Triggers>
     <CalendarTrigger>
       <StartBoundary>{start}</StartBoundary>
-      <ScheduleByDay><DaysInterval>1</DaysInterval></ScheduleByDay>
+      {schedule}
     </CalendarTrigger>
   </Triggers>
   <Principals>
-    <Principal id="Backup">
+    <Principal id="{principal}">
       <UserId>{account}</UserId>
       <LogonType>S4U</LogonType>
       <RunLevel>HighestAvailable</RunLevel>
@@ -406,9 +459,9 @@ fn task_xml(exe: &Path, account: &str, backup: &Backup, start: &str) -> Result<S
   <Settings>
     <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
     <StartWhenAvailable>true</StartWhenAvailable>
-    <ExecutionTimeLimit>PT30M</ExecutionTimeLimit>
+    <ExecutionTimeLimit>{limit}</ExecutionTimeLimit>
   </Settings>
-  <Actions Context="Backup">
+  <Actions Context="{principal}">
     <Exec>
       <Command>{exe}</Command>
       <Arguments>{args}</Arguments>
@@ -416,7 +469,25 @@ fn task_xml(exe: &Path, account: &str, backup: &Backup, start: &str) -> Result<S
   </Actions>
 </Task>
 "#
-    ))
+    )
+}
+
+/// Argumen task sebagai satu baris perintah. Kata biasa (perintah dan opsi) tidak dikutip.
+pub(crate) fn task_command_line(args: &[String]) -> String {
+    args.iter()
+        .map(|arg| {
+            if !arg.is_empty()
+                && arg
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
+            {
+                arg.clone()
+            } else {
+                task_arg(Path::new(arg))
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 fn sharing_error(error: &io::Error) -> bool {
@@ -447,10 +518,7 @@ fn replace_tools_exe(temp: &Path, exe: &Path, timeout: Duration) -> Result<()> {
             return Err(error.into());
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
-        anyhow::ensure!(
-            !remaining.is_zero(),
-            "backup malam sedang jalan, ulangi deploy nanti"
-        );
+        anyhow::ensure!(!remaining.is_zero(), "{TOOLS_BUSY}");
         std::thread::sleep(TOOLS_RETRY_INTERVAL.min(remaining));
     }
 }
@@ -501,13 +569,13 @@ fn task_query_text(bytes: &[u8]) -> Result<String> {
 
 #[derive(Deserialize)]
 #[serde(rename_all = "PascalCase")]
-struct TaskAction {
-    command: String,
+pub(crate) struct TaskAction {
+    pub(crate) command: String,
     #[serde(default)]
-    arguments: String,
+    pub(crate) arguments: String,
 }
 
-fn read_task_action(bytes: &[u8]) -> Result<TaskAction> {
+pub(crate) fn read_task_action(bytes: &[u8]) -> Result<TaskAction> {
     #[derive(Deserialize)]
     #[serde(rename_all = "PascalCase")]
     struct Task {
@@ -520,35 +588,41 @@ fn read_task_action(bytes: &[u8]) -> Result<TaskAction> {
     }
 
     let text = task_query_text(bytes)?;
-    let task: Task = quick_xml::de::from_str(&text).context("gagal membaca aksi task backup")?;
+    let task: Task = quick_xml::de::from_str(&text).context("gagal membaca aksi task")?;
     Ok(task.actions.exec)
 }
 
-fn query_task() -> Result<Option<TaskAction>> {
+fn query_task(task: &ToolsTask) -> Result<Option<TaskAction>> {
     let query = Command::new("schtasks.exe")
-        .args(["/Query", "/TN", TASK, "/XML", "/HRESULT"])
+        .args(["/Query", "/TN", task.name, "/XML", "/HRESULT"])
         .output()
-        .context("gagal menjalankan schtasks /Query untuk task backup")?;
+        .with_context(|| {
+            format!(
+                "gagal menjalankan schtasks /Query untuk task {}",
+                task.label
+            )
+        })?;
     if query.status.code() == Some(TASK_NOT_FOUND) {
         return Ok(None);
     }
     anyhow::ensure!(
         query.status.success(),
-        "gagal memeriksa task backup ({})",
+        "gagal memeriksa task {} ({})",
+        task.label,
         query.status
     );
     read_task_action(&query.stdout).map(Some)
 }
 
-fn task_arguments(args: &str) -> Result<Vec<String>> {
-    anyhow::ensure!(!args.contains('\0'), "argumen task backup mengandung NUL");
+pub(crate) fn task_arguments(args: &str) -> Result<Vec<String>> {
+    anyhow::ensure!(!args.contains('\0'), "argumen task mengandung NUL");
     // CommandLineToArgvW mengurai argumen pertama sebagai nama program.
     let command: Vec<u16> = format!("task {args}").encode_utf16().chain([0]).collect();
     let mut count = 0;
     // SAFETY: string berakhir NUL dan count menunjuk ke i32 yang bisa ditulis.
     let argv = unsafe { CommandLineToArgvW(command.as_ptr(), &mut count) };
     if argv.is_null() {
-        return Err(io::Error::last_os_error()).context("gagal membaca argumen task backup");
+        return Err(io::Error::last_os_error()).context("gagal membaca argumen task");
     }
     // SAFETY: API mengembalikan count pointer valid ke string berakhir NUL dalam alokasi argv.
     let args = unsafe {
@@ -570,11 +644,16 @@ fn task_command(action: &TaskAction) -> &str {
     action.command.trim().trim_matches('"')
 }
 
+/// Aksi task menjalankan `exe`.
+pub(crate) fn runs_exe(action: &TaskAction, exe: &Path) -> bool {
+    task_command(action)
+        .replace('/', "\\")
+        .eq_ignore_ascii_case(&exe.to_string_lossy().replace('/', "\\"))
+}
+
 fn verify_task_action(action: &TaskAction, exe: &Path) -> Result<Backup> {
     anyhow::ensure!(
-        task_command(action)
-            .replace('/', "\\")
-            .eq_ignore_ascii_case(&exe.to_string_lossy().replace('/', "\\")),
+        runs_exe(action, exe),
         "aksi task backup tidak menunjuk ke {}",
         exe.display()
     );
@@ -643,14 +722,16 @@ fn registration_settings(
 
 fn install_task(backup: Backup) -> Result<()> {
     let _lock = Mutex::lock(
-        r"Global\APPHubBackupTask",
+        BACKUP_TASK.mutex,
         "pemasangan task backup lain sedang berjalan",
     )?;
     let exe = publish_tools_exe(Path::new(HUB), &std::env::current_exe()?)?;
-    let action = query_task()?;
+    let action = query_task(&BACKUP_TASK)?;
     if let Some(settings) = registration_settings(action.as_ref(), &exe, backup)? {
-        register_task(&exe, &settings)?;
-        let action = query_task()?.context("task backup tidak ditemukan setelah pemasangan")?;
+        let (account, start) = registration(&BACKUP_TASK)?;
+        register_task(&BACKUP_TASK, &task_xml(&exe, &account, &settings, &start)?)?;
+        let action =
+            query_task(&BACKUP_TASK)?.context("task backup tidak ditemukan setelah pemasangan")?;
         anyhow::ensure!(
             verify_task_action(&action, &exe)? == settings,
             "parameter task backup tidak cocok setelah pemasangan"
@@ -660,12 +741,42 @@ fn install_task(backup: Backup) -> Result<()> {
     Ok(())
 }
 
-fn register_task(exe: &Path, backup: &Backup) -> Result<()> {
+/// Memasang `task` yang menjalankan binary di `tools` dengan `args`, lalu memastikan aksi
+/// yang terpasang sama. Binary ini disalin ke `tools` dulu, seperti `backup-harian --pasang-task`.
+pub(crate) fn install_tools_task(task: &ToolsTask, args: &[String]) -> Result<PathBuf> {
+    anyhow::ensure!(
+        args.iter().all(|arg| arg.is_ascii()),
+        "argumen atau path task {} memuat karakter non-ASCII. Daftarkan task secara manual di Task Scheduler",
+        task.label
+    );
+    let _lock = Mutex::lock(
+        task.mutex,
+        &format!("pemasangan task {} lain sedang berjalan", task.label),
+    )?;
+    let exe = publish_tools_exe(Path::new(HUB), &std::env::current_exe()?)?;
+    let (account, start) = registration(task)?;
+    let xml = tools_task_xml(task, &exe, &account, &task_command_line(args), &start);
+    register_task(task, &xml)?;
+    let action = query_task(task)?
+        .with_context(|| format!("task {} tidak ditemukan setelah pemasangan", task.label))?;
+    anyhow::ensure!(
+        runs_exe(&action, &exe) && task_arguments(&action.arguments)? == args,
+        "aksi task {} tidak cocok setelah pemasangan",
+        task.label
+    );
+    Ok(exe)
+}
+
+/// Akun Administrator lokal dan waktu mulai pertama (hari ini, jam `task.at`).
+fn registration(task: &ToolsTask) -> Result<(String, String)> {
     let computer = std::env::var("COMPUTERNAME").context("COMPUTERNAME tidak ada")?;
     let t = local_time();
-    let start = format!("{:04}-{:02}-{:02}T02:00:00", t.wYear, t.wMonth, t.wDay);
-    let xml = task_xml(exe, &format!(r"{computer}\Administrator"), backup, &start)?;
-    let file = std::env::temp_dir().join(format!("app-backup-{}.xml", uuid::Uuid::new_v4()));
+    let start = format!("{:04}-{:02}-{:02}T{}", t.wYear, t.wMonth, t.wDay, task.at);
+    Ok((format!(r"{computer}\Administrator"), start))
+}
+
+fn register_task(task: &ToolsTask, xml: &str) -> Result<()> {
+    let file = std::env::temp_dir().join(format!("app-task-{}.xml", uuid::Uuid::new_v4()));
     let result = (|| {
         let encoded: Vec<u8> = std::iter::once(0xFEFFu16)
             .chain(xml.encode_utf16())
@@ -673,13 +784,14 @@ fn register_task(exe: &Path, backup: &Backup) -> Result<()> {
             .collect();
         fs::write(&file, encoded)?;
         let status = Command::new("schtasks.exe")
-            .args(["/Create", "/TN", TASK, "/XML"])
+            .args(["/Create", "/TN", task.name, "/XML"])
             .arg(&file)
             .arg("/F")
             .status()?;
         anyhow::ensure!(
             status.success(),
-            "gagal memasang task backup ({status}). Jalankan sebagai Administrator"
+            "gagal memasang task {} ({status}). Jalankan sebagai Administrator",
+            task.label
         );
         Ok(())
     })();
@@ -945,6 +1057,53 @@ mod tests {
         assert!(xml.contains("<LogonType>S4U</LogonType>"));
         assert!(xml.contains("<StartWhenAvailable>true</StartWhenAvailable>"));
         assert!(xml.contains("<ExecutionTimeLimit>PT30M</ExecutionTimeLimit>"));
+        assert!(xml.contains("<ScheduleByDay><DaysInterval>1</DaysInterval></ScheduleByDay>"));
+        assert!(
+            xml.contains(r#"<Principal id="Backup">"#)
+                && xml.contains(r#"<Actions Context="Backup">"#)
+        );
+    }
+
+    #[test]
+    fn tools_task_arguments_survive_quoting_including_a_trailing_backslash() {
+        let task = ToolsTask {
+            name: r"\Uji",
+            label: "uji",
+            mutex: r"Global\Uji",
+            schedule: "<ScheduleByWeek><DaysOfWeek><Sunday /></DaysOfWeek><WeeksInterval>1</WeeksInterval></ScheduleByWeek>",
+            at: "03:30:00",
+            limit: "PT3H",
+            principal: "Uji",
+        };
+        let args: Vec<String> = [
+            "docs-bc",
+            "--folder",
+            r"D:\Hub Uji\docs-bc\",
+            "--ingest",
+            r"C:\Uji & Cadangan\config.toml",
+        ]
+        .map(String::from)
+        .to_vec();
+        let exe = PathBuf::from(r"C:\Hub Uji\tools").join(EXE);
+        let line = task_command_line(&args);
+        assert_eq!(
+            line,
+            r#"docs-bc --folder "D:\Hub Uji\docs-bc\\" --ingest "C:\Uji & Cadangan\config.toml""#
+        );
+        let xml = tools_task_xml(
+            &task,
+            &exe,
+            r"PC\Administrator",
+            &line,
+            "2001-05-06T03:30:00",
+        );
+        assert!(
+            xml.contains("<Sunday />")
+                && xml.contains("<ExecutionTimeLimit>PT3H</ExecutionTimeLimit>")
+        );
+        let action = read_task_action(xml.as_bytes()).unwrap();
+        assert!(runs_exe(&action, &exe));
+        assert_eq!(task_arguments(&action.arguments).unwrap(), args);
     }
 
     #[test]
@@ -980,10 +1139,8 @@ mod tests {
             .unwrap();
 
         let error = replace_tools_exe(&temp, &exe, Duration::ZERO).unwrap_err();
-        assert_eq!(
-            error.to_string(),
-            "backup malam sedang jalan, ulangi deploy nanti"
-        );
+        assert_eq!(error.to_string(), TOOLS_BUSY);
+        assert!(TOOLS_BUSY.contains("backup") && TOOLS_BUSY.contains("docs-bc"));
         assert_eq!(fs::read_to_string(&temp).unwrap(), "binary baru");
 
         drop(lock);

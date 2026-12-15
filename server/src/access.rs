@@ -64,6 +64,48 @@ pub(crate) fn init(tx: &Transaction<'_>) -> rusqlite::Result<()> {
     Ok(())
 }
 
+/// Label yang dulu dicentang per orang untuk membuka Counting app. Kini aplikasi itu mengikuti
+/// departemen PPIC, jadi label ini bukan departemen lagi.
+pub(crate) const OLD_COUNTING_LABEL: &str = "Counting app";
+
+/// Mengganti label lama yang bukan departemen: Counting app menjadi PPIC, dan label Big Five
+/// dihapus karena akses Big Five hanya datang dari grant ARCHIVE. Berjalan setiap startup karena slot
+/// lama bisa menulis label itu lagi. Mengembalikan jumlah akun yang diubah.
+pub(crate) fn migrate_old_labels(tx: &Transaction<'_>) -> rusqlite::Result<usize> {
+    let users = tx
+        .prepare(
+            "SELECT id, departments FROM users_with_access WHERE id IN
+             (SELECT user_id FROM user_departments WHERE department IN (?1, ?2))",
+        )?
+        .query_map(params![OLD_COUNTING_LABEL, crate::acl::BIG_FIVE], |row| {
+            Ok((row.get::<_, i64>(0)?, from_row(row, 1)?))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let changed = users.len();
+    for (id, departments) in users {
+        replace(tx, id, &current_departments(departments))?;
+    }
+    tx.execute(
+        "UPDATE users SET requested_department = ?1 WHERE requested_department = ?2 COLLATE NOCASE",
+        params![crate::counting_app::DEPARTEMEN, OLD_COUNTING_LABEL],
+    )?;
+    Ok(changed)
+}
+
+/// Departemen yang berlaku dari daftar tersimpan. Label lama yang bisa ditulis slot lama di
+/// antara dua startup dibaca seperti hasil migrasi: Counting app menjadi PPIC, label Big Five
+/// dibuang. Hasilnya urut dan unik.
+pub(crate) fn current_departments(mut departments: Vec<String>) -> Vec<String> {
+    departments.retain(|department| !crate::acl::is_big_five(department));
+    for department in &mut departments {
+        if department.trim().eq_ignore_ascii_case(OLD_COUNTING_LABEL) {
+            *department = crate::counting_app::DEPARTEMEN.to_owned();
+        }
+    }
+    sort_departments(&mut departments);
+    departments
+}
+
 pub(crate) fn from_row(row: &Row<'_>, column: usize) -> rusqlite::Result<Vec<String>> {
     serde_json::from_str(row.get_ref(column)?.as_str()?)
         .map_err(|err| rusqlite::Error::FromSqlConversionFailure(column, Type::Text, Box::new(err)))

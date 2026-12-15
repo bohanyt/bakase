@@ -84,7 +84,7 @@ pub(super) async fn cli(hub: &Path, args: &[String]) -> Result<()> {
         }
         _ => {}
     }
-    let _lock = Mutex::lock(r"Global\APPHubDeploy", "operasi slot lain sedang berjalan")?;
+    let _lock = Mutex::lock(r"Global\BakaseDeploy", "operasi slot lain sedang berjalan")?;
     match args.as_slice() {
         ["setup"] => setup(hub),
         ["siapkan", slot, "--dari", stage] => prepare(hub, Slot::parse(slot)?, Path::new(stage)),

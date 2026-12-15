@@ -695,6 +695,7 @@ async fn revoked_text_source_blocks_summarization_and_disclosure() {
         sheet: None,
         image: None,
         evidence_only: false,
+        file: None,
     };
     let answer = format!("Contoh jawaban [7]. {}", "x".repeat(4900));
     let metadata = agent::SourceRef {

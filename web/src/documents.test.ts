@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { test } from "node:test";
-import { CHUNK_GONE, pdfCitationNote, showPdfAfterChunkError, sourcePreviewPage, sourcePreviewText, unsearchableSummary } from "./documents.ts";
+import { CHUNK_GONE, learnLink, pdfCitationNote, referenceNote, showPdfAfterChunkError, sourcePreviewPage, sourcePreviewText, unsearchableSummary } from "./documents.ts";
 
 test("sitasi PDF yang potongannya hilang ditandai sebagai file terbaru", () => {
   const gone = pdfCitationNote(CHUNK_GONE, "Potongan ini sudah tidak ada.");
@@ -45,4 +45,22 @@ test("ringkasan melewati kelompok kosong dan hanya tampil jika ada file yang bel
   assert.equal(unsearchableSummary({ ok: 4, vision: 1 }), null);
   assert.equal(unsearchableSummary({ gambar: 2 }), "2 file belum bisa dicari Bakase: 2 menunggu dibaca.");
   assert.equal(unsearchableSummary({ kosong: 1 }), "1 file belum bisa dicari Bakase: 1 tidak bisa dibaca.");
+});
+
+test("tautan sitasi hanya ke halaman Microsoft Learn", () => {
+  const page = "https://learn.microsoft.com/en-us/dynamics365/business-central/production-how-to-create-production-orders";
+  assert.equal(learnLink(page), page);
+  assert.equal(learnLink("https://contoh.test/learn.microsoft.com/"), null);
+  assert.equal(learnLink("javascript:alert(1)"), null);
+  assert.equal(learnLink(null), null);
+  assert.equal(learnLink(undefined), null);
+});
+
+test("atribusi CC BY tampil untuk semua potongan sumber rujukan, tautan Learn hanya kalau valid", () => {
+  const page = "https://learn.microsoft.com/en-us/dynamics365/business-central/finance-setup";
+  assert.deepEqual(referenceNote(true, page), { learn: page });
+  assert.deepEqual(referenceNote(true, null), { learn: null });
+  assert.deepEqual(referenceNote(true, "https://contoh.test/"), { learn: null });
+  assert.equal(referenceNote(false, page), null);
+  assert.equal(referenceNote(undefined, page), null);
 });

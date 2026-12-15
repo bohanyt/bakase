@@ -226,6 +226,23 @@ pub struct SourceConfig {
     /// Siapa yang boleh membaca isi folder ini. Contoh:
     /// `{ type = "departemen", departments = ["Review"] }`, `{ type = "umum" }`, `{ type = "admin" }`.
     pub visibility: Visibility,
+    /// Sumber rujukan luar, misalnya docs resmi Business Central (`docs-bc`): tidak ikut
+    /// pencarian chat biasa, hanya dicari saat AI Agent memilih sumber ini lewat filter
+    /// `source`, supaya dokumen internal tetap di urutan atas. Catatan CC BY di web dan paragraf
+    /// prompt docs BC saat ini menganggap semua sumber rujukan adalah docs resmi Microsoft;
+    /// sesuaikan keduanya kalau menambah sumber rujukan lain.
+    #[serde(default)]
+    pub rujukan: bool,
+}
+
+/// Sumber yang ikut pencarian: sumber rujukan hanya kalau dipilih lewat `chosen`, supaya
+/// pencarian tanpa filter (chat dan palet Ctrl+K) tetap mendahulukan dokumen internal.
+pub fn searched_sources(sources: &[SourceConfig], chosen: Option<&str>) -> Vec<SourceConfig> {
+    sources
+        .iter()
+        .filter(|s| !s.rujukan || chosen == Some(s.name.as_str()))
+        .cloned()
+        .collect()
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -356,6 +373,35 @@ impl Config {
         cfg.gambar = cfg
             .gambar
             .filter(|gambar| !gambar.model.as_os_str().is_empty());
+        let old_counting = |d: &str| {
+            d.trim()
+                .eq_ignore_ascii_case(crate::access::OLD_COUNTING_LABEL)
+        };
+        if cfg
+            .auth
+            .departments
+            .iter()
+            .any(|d| old_counting(d.as_str()))
+        {
+            tracing::warn!(
+                "[auth].departments masih memuat \"Counting app\" dan dibaca sebagai \"PPIC\", karena Counting app kini mengikuti departemen PPIC. Ganti dengan \"PPIC\"."
+            );
+            let mut departments: Vec<String> = Vec::new();
+            for department in std::mem::take(&mut cfg.auth.departments) {
+                let department = if old_counting(&department) {
+                    crate::counting_app::DEPARTEMEN.to_owned()
+                } else {
+                    department
+                };
+                if !departments
+                    .iter()
+                    .any(|d| d.trim().eq_ignore_ascii_case(department.trim()))
+                {
+                    departments.push(department);
+                }
+            }
+            cfg.auth.departments = departments;
+        }
         // Path relatif dihitung dari folder config, bukan dari folder tempat perintah
         // dijalankan, supaya server, service, dan `ingest` selalu memakai data yang sama.
         if let Some(base) = std::path::absolute(path)?.parent() {
@@ -471,6 +517,42 @@ visibility = { type = "admin" }
     }
 
     #[test]
+    fn old_counting_department_becomes_ppic_without_failing_startup() {
+        let dir = std::env::temp_dir().join(format!("rag-hub-config-{}", rand::random::<u64>()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.toml");
+        for (listed, expected) in [
+            (
+                r#"["Umum", "Counting app", "IT"]"#,
+                &["Umum", "PPIC", "IT"][..],
+            ),
+            (
+                r#"["Umum", " counting app ", "IT", "ppic"]"#,
+                &["Umum", "PPIC", "IT"][..],
+            ),
+            (r#"["Umum", "IT", "PPIC"]"#, &["Umum", "IT", "PPIC"][..]),
+        ] {
+            std::fs::write(
+                &path,
+                format!(
+                    r#"
+[azure]
+endpoint = "https://contoh.openai.azure.com"
+deployment = "vision"
+
+[auth]
+departments = {listed}
+"#
+                ),
+            )
+            .unwrap();
+            let cfg = Config::load(&path).unwrap();
+            assert_eq!(cfg.auth.departments, expected, "{listed}");
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn relative_paths_follow_the_config_folder() {
         let dir = std::env::temp_dir().join(format!("rag-hub-config-{}", rand::random::<u32>()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -501,6 +583,7 @@ visibility = {{ type = "admin" }}
 name = "Umum"
 path = '{}'
 visibility = {{ type = "umum" }}
+rujukan = true
 "#,
                 absolute.display()
             ),
@@ -512,6 +595,8 @@ visibility = {{ type = "umum" }}
         assert_eq!(cfg.data_dir, dir.join("../data"));
         assert_eq!(cfg.sources[0].path, dir.join("sumber/Review"));
         assert_eq!(cfg.sources[1].path, absolute, "path absolut tidak diubah");
+        assert!(!cfg.sources[0].rujukan, "bawaan bukan sumber rujukan");
+        assert!(cfg.sources[1].rujukan);
         let makna = cfg.makna.unwrap();
         assert_eq!(makna.model, dir.join("models/uji"));
         assert_eq!(

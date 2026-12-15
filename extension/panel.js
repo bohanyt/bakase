@@ -112,6 +112,42 @@ async function activeTab() {
   return tab;
 }
 
+/** Business Central online. BC on-premise dikenali dari parameter `company` di alamatnya, atau dari
+ * nama instance web client bawaan di awal path (`/BC/`, `/BC250/`) saat company bawaan dipakai. */
+const BC_HOST = /(^|\.)businesscentral\.dynamics\.com$/i;
+const BC_INSTANCE = /^\/bc[0-9]*(\/|$)/i;
+const MAX_BC_PAGE = 2000000000;
+
+/** Nomor page Business Central dari parameter `page=` di alamat tab, atau null kalau tab itu
+ * bukan BC. Situs lain juga memakai `page=` untuk nomor halaman daftar, jadi alamatnya
+ * harus BC online atau BC on-premise (memuat `company`, atau path instance `/BC…/`). */
+function bcPage(address) {
+  let url;
+  try {
+    url = new URL(address);
+  } catch {
+    return null;
+  }
+  if (!/^https?:$/.test(url.protocol)) return null;
+  const page = url.searchParams.get("page") || "";
+  if (!/^[1-9][0-9]{0,9}$/.test(page) || Number(page) > MAX_BC_PAGE) return null;
+  const bc = BC_HOST.test(url.hostname) || url.searchParams.has("company") || BC_INSTANCE.test(url.pathname);
+  return bc ? Number(page) : null;
+}
+
+/** Bakase menanyakan page BC tab aktif setiap kali pesan dikirim. Hanya nomornya yang dibalas;
+ * alamat, judul, dan isi tab tidak. */
+async function answerBcPage(msg) {
+  let page = null;
+  try {
+    const tab = await activeTab();
+    page = tab?.url ? bcPage(tab.url) : null;
+  } catch {
+    // Edge bisa gagal mengembalikan tab; pesan tetap dikirim tanpa page.
+  }
+  frame.contentWindow.postMessage({ type: "app:page-bc-hasil", id: msg.id, page }, HUB);
+}
+
 function displayUrl(url) {
   const address = new URL(url);
   return /^https?:$/.test(address.protocol) ? address.origin + address.pathname : "";
@@ -888,6 +924,7 @@ window.addEventListener("message", (event) => {
   }
   if (typeof msg.id !== "string") return;
   if (msg.type === "app:baca-halaman") void readPage(msg);
+  else if (msg.type === "app:page-bc") void answerBcPage(msg);
   else if (msg.type === "app:wa-daftar") void daftarWa(msg);
   else if (msg.type === "app:wa-tarik") void tarikWa(msg);
   else if (msg.type === "app:wa-batal") void batalWa(msg);

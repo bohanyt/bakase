@@ -80,7 +80,7 @@
   width: min(270px, calc(100% - 24px));
   margin: 0;
   padding: 6px;
-  border-radius: 12px;
+  border-radius: var(--radius-10);
 }
 
 .help-menu :is(a, button) {
@@ -90,7 +90,7 @@
   gap: 10px;
   width: 100%;
   padding: 9px 10px;
-  border-radius: 8px;
+  border-radius: var(--radius-6);
   text-align: left;
   text-decoration: none;
   color: inherit;
@@ -112,7 +112,7 @@
 .help-menu small {
   display: block;
   color: var(--muted);
-  font-size: .85rem;
+  font-size: var(--fs-13);
 }
 
 .help-menu hr {
@@ -124,7 +124,7 @@
 .extension-dialog {
   width: min(940px, calc(100% - 24px));
   max-height: calc(100% - 24px);
-  border-radius: 14px;
+  border-radius: var(--radius-14);
   padding: 16px 22px;
   line-height: 1.5;
 }
@@ -142,7 +142,7 @@
 
 .extension-dialog-head h2 {
   margin: 0;
-  font-size: 1.15rem;
+  font-size: var(--fs-17);
   font-weight: 600;
 }
 
@@ -167,7 +167,7 @@
 }
 
 .extension-dialog li.on {
-  border-radius: 9px;
+  border-radius: var(--radius-10);
   background: var(--bubble);
 }
 
@@ -182,7 +182,7 @@
 
 .extension-dialog code {
   padding: 1px 5px;
-  border-radius: 5px;
+  border-radius: var(--radius-6);
   background: var(--bubble);
   font: inherit;
   white-space: nowrap;
@@ -192,9 +192,9 @@
   display: inline-block;
   margin-top: 7px;
   padding: 6px 14px;
-  border-radius: 999px;
+  border-radius: var(--radius-round);
   text-decoration: none;
-  font-size: .93rem;
+  font-size: var(--fs-15);
   font-weight: 600;
   background: var(--send-bg);
   color: var(--send-fg);
@@ -210,11 +210,7 @@
 .extension-copy-status {
   display: block;
   color: var(--muted);
-  font-size: .85rem;
-}
-
-.search-tabs.extension-tabs {
-  padding: 0 0 12px;
+  font-size: var(--fs-13);
 }
 
 .extension-guide {
@@ -228,7 +224,7 @@
   position: relative;
   overflow: hidden;
   border: 1px solid var(--line);
-  border-radius: 12px;
+  border-radius: var(--radius-14);
   background: #171717;
 }
 
@@ -243,10 +239,10 @@
   right: 12px;
   bottom: 12px;
   padding: 5px 14px;
-  border-radius: 999px;
+  border-radius: var(--radius-round);
   background: #fff;
   color: #0d0d0d;
-  font-size: .9rem;
+  font-size: var(--fs-13);
   font-weight: 600;
 }
 
@@ -264,7 +260,7 @@
 .extension-dialog-foot {
   padding-top: 9px;
   border-top: 1px solid var(--line);
-  font-size: .87rem;
+  font-size: var(--fs-13);
 }
 
 .extension-dialog-foot p {
@@ -283,7 +279,7 @@
   padding: 0 12px;
   border-bottom: 1px solid var(--line);
   background: var(--side);
-  font-size: .87rem;
+  font-size: var(--fs-13);
   color: var(--muted);
 }
 

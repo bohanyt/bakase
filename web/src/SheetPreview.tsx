@@ -14,16 +14,28 @@ import { CiteContext } from "./citeContext";
 import { OpeningNote } from "./OpeningNote";
 import { columnName, edgeScrollStep, markdownTable, rangeA1, rangeBounds, type CellPos } from "./quote";
 import {
+  arrowExtend,
+  clickExtend,
   clipboardTable,
   distinctValues,
+  dragTo,
   FILTER_CHOICE_HEIGHT,
   filterChoiceRange,
   focusSheet,
   formatCell,
+  headerSelect,
+  headerTap,
+  rangeCells,
+  selectedHeads,
+  selectionRange,
   visibleRows,
+  type Bounds,
   type Cell,
   type Distinct,
+  type DragMode,
   type Filters,
+  type Head,
+  type SheetSelection,
   type Sort,
   type ViewColumn,
 } from "./sheetView";
@@ -63,6 +75,7 @@ const SheetRow = memo(function SheetRow({
   selLeft,
   selRight,
   focusCol,
+  wholeRow,
 }: {
   row: readonly Cell[];
   /** Baris di tampilan (2 = baris data pertama yang tampil), untuk pilihan sel. */
@@ -74,10 +87,14 @@ const SheetRow = memo(function SheetRow({
   selLeft: number;
   selRight: number;
   focusCol: number;
+  /** Seluruh baris terpilih: nomor barisnya ditandai. */
+  wholeRow: boolean;
 }) {
   return (
     <tr>
-      <td className="rownum">{rowNum}</td>
+      <td className={cellClass("rownum", wholeRow && "sel-head")} data-row={viewRow}>
+        {rowNum}
+      </td>
       {columns.map((c, j) => {
         const v = row[j] ?? null;
         // Di kolom teks, "=..." tetap teks biasa.
@@ -101,16 +118,21 @@ const SheetRow = memo(function SheetRow({
   );
 });
 
-/** `all`: Ctrl+A, seluruh baris yang tampil (juga yang tidak digambar). `focus` tetap di baris
- * yang digambar supaya panah sesudahnya tidak melompat. */
-type SheetSelection = { anchor: CellPos; focus: CellPos; all?: boolean };
 type MenuAt = { col: number; x: number; below: number; above: number; trigger: HTMLElement };
 
-function cellAt(target: EventTarget | null): CellPos | null {
-  if (target instanceof Element && target.closest(".filter-btn")) return null;
-  const el = target instanceof Element ? target.closest("[data-cell]") : null;
+/** Sel atau judul di bawah kursor. Nomor baris dihitung kolom pertama (seret sel ke kiri berhenti
+ * di kolom A), judul kolom dihitung baris 1. Tombol filter bukan bagian pilihan. */
+function hitAt(target: EventTarget | null): (CellPos & { head?: Head }) | null {
+  if (!(target instanceof Element) || target.closest(".filter-btn")) return null;
+  const el = target.closest("[data-cell], [data-row]");
+  const rowHead = el?.getAttribute("data-row");
+  if (rowHead) {
+    const row = Number(rowHead);
+    return Number.isInteger(row) ? { row, col: 0, head: row === 1 ? "all" : "row" } : null;
+  }
   const [row, col] = (el?.getAttribute("data-cell") ?? "").split(":").map(Number);
-  return Number.isInteger(row) && Number.isInteger(col) ? { row, col } : null;
+  if (!Number.isInteger(row) || !Number.isInteger(col)) return null;
+  return row === 1 ? { row, col, head: "col" } : { row, col };
 }
 
 const samePos = (a: CellPos, b: CellPos) => a.row === b.row && a.col === b.col;
@@ -409,7 +431,8 @@ export function SheetPreview({
   const [copied, setCopied] = useState(false);
   const wrapRef = useRef<HTMLDivElement>(null);
   const tabsRef = useRef<HTMLDivElement>(null);
-  const dragging = useRef(false);
+  const dragging = useRef<DragMode | null>(null);
+  const onCorner = useRef(false);
   const pointerType = useRef("mouse");
   const statusId = useId();
   const gridId = useId();
@@ -432,7 +455,9 @@ export function SheetPreview({
     const step = () => {
       frame = 0;
       const wrap = wrapRef.current;
-      if (!dragging.current || !wrap || !point) return;
+      const mode = dragging.current;
+      // Pojok yang baru ditekan tidak menggulir sampai kursor keluar dari baris 1.
+      if (!mode || !wrap || !point || onCorner.current) return;
       const r = wrap.getBoundingClientRect();
       const left = r.left + wrap.clientLeft;
       const top = r.top + wrap.clientTop;
@@ -441,17 +466,21 @@ export function SheetPreview({
       // Nomor baris dan judul kolom menempel, jadi tepi sel yang terlihat ada di balik keduanya.
       const start = left + (wrap.querySelector<HTMLElement>("thead .rownum")?.offsetWidth ?? 0);
       const head = top + (wrap.querySelector<HTMLElement>("thead")?.offsetHeight ?? 0);
-      const dx = edgeScrollStep(point.x, start, right);
-      const dy = edgeScrollStep(point.y, head, bottom);
+      // Seret nomor baris hanya bergulir tegak, judul kolom hanya mendatar.
+      const dx = mode === "rows" ? 0 : edgeScrollStep(point.x, start, right);
+      const dy = mode === "cols" ? 0 : edgeScrollStep(point.y, head, bottom);
       const x0 = wrap.scrollLeft;
       const y0 = wrap.scrollTop;
       if (dx || dy) wrap.scrollBy({ left: dx, top: dy, behavior: "instant" });
-      if (wrap.scrollLeft === x0 && wrap.scrollTop === y0) return;
+      const scrolled = wrap.scrollLeft !== x0 || wrap.scrollTop !== y0;
+      // Sudah paling atas dan kursor di baris judul: ujung pilihan sampai baris 1.
+      const atHead = !scrolled && mode !== "cols" && point.y < head && wrap.scrollTop === 0;
+      if (!scrolled && !atHead) return;
       const x = Math.min(Math.max(point.x, start + 1), right - 2);
-      const y = Math.min(Math.max(point.y, head + 1), bottom - 2);
-      const pos = cellAt(document.elementFromPoint(x, y));
-      if (pos) setSel((s) => (s && !samePos(s.focus, pos) ? { anchor: s.anchor, focus: pos } : s));
-      frame = requestAnimationFrame(step);
+      const y = atHead ? (top + head) / 2 : Math.min(Math.max(point.y, head + 1), bottom - 2);
+      const pos = hitAt(document.elementFromPoint(x, y));
+      if (pos) setSel((s) => s && dragTo(s, mode, pos));
+      if (scrolled) frame = requestAnimationFrame(step);
     };
     const move = (e: PointerEvent) => {
       if (!dragging.current) return;
@@ -459,7 +488,7 @@ export function SheetPreview({
       if (!frame) frame = requestAnimationFrame(step);
     };
     const up = () => {
-      dragging.current = false;
+      dragging.current = null;
       point = null;
     };
     window.addEventListener("pointermove", move);
@@ -493,9 +522,12 @@ export function SheetPreview({
   const fileRow = (viewRow: number) => (viewRow <= 1 ? 1 : (order[viewRow - 2] ?? 0) + 2);
   const changed = view.filters.size > 0 || view.sort !== null;
   // `box`: rentang yang disorot di baris yang digambar. `range`: rentang yang dikutip dan disalin
-  // (setelah Ctrl+A, sampai baris terakhir yang tampil walau tidak digambar).
+  // (setelah Ctrl+A, pojok, atau judul kolom: sampai baris terakhir yang tampil walau tidak digambar).
   const box = sel && rangeBounds(sel.anchor, sel.focus);
-  const range = box && sel?.all ? { ...box, bottom: order.length + 1 } : box;
+  const range = sel && selectionRange(sel, order.length + 1);
+  const heads = range ? selectedHeads(range, order.length + 1, lastCol) : null;
+  const wholeRow = (r: number) => !!heads?.rows && r >= heads.rows.top && r <= heads.rows.bottom;
+  const wholeCol = (j: number) => !!heads?.cols && j >= heads.cols.left && j <= heads.cols.right;
   const a1 = range
     ? rangeA1(sheetLabel, { row: fileRow(range.top), col: range.left }, { row: fileRow(range.bottom), col: range.right }) +
       (changed && range.bottom > range.top ? " (tampilan difilter/diurutkan)" : "")
@@ -528,26 +560,17 @@ export function SheetPreview({
     wrapRef.current?.scrollTo(0, 0);
   }
 
-  function select(pos: CellPos, extend: boolean) {
+  /** `extend`: Shift+klik memperluas dari sel aktif, Shift+panah menggeser ujung pilihan. */
+  function select(pos: CellPos, extend: "click" | "arrow" | null) {
     setCiteError(null);
-    setSel((s) => (extend && s ? { anchor: s.anchor, focus: pos } : { anchor: pos, focus: pos }));
-  }
-
-  /** Baris data dalam rentang (urutan tampilan), dan judul kolom kalau baris judul ikut dipilih. */
-  function rangeRows(b: NonNullable<typeof box>) {
-    const cols = Array.from({ length: b.right - b.left + 1 }, (_, i) => b.left + i);
-    const rows: Cell[][] = [];
-    for (let r = Math.max(b.top, 2); r <= b.bottom; r++) {
-      const row = rowAt(r);
-      rows.push(cols.map((j) => row[j] ?? null));
-    }
-    const header = b.top === 1 ? cols.map((j) => sheet.columns[j]?.header ?? "") : null;
-    return { cols, rows, header };
+    setSel((s) =>
+      !s || !extend ? { anchor: pos, focus: pos } : extend === "click" ? clickExtend(s, pos) : arrowExtend(s, pos),
+    );
   }
 
   /** Isi rentang sebagai tabel kecil, dengan judul kolom supaya angkanya punya arti. */
-  function rangeText(b: NonNullable<typeof box>): string {
-    const { cols, rows } = rangeRows(b);
+  function rangeText(b: Bounds): string {
+    const { cols, rows } = rangeCells(sheet.rows, order, sheet.columns, b);
     const header = cols.map((j) => sheet.columns[j]?.header?.trim() || columnName(j));
     return markdownTable(
       header,
@@ -565,7 +588,7 @@ export function SheetPreview({
   /** Isi clipboard: tabel HTML untuk Excel/Word dan teks bertab, hanya baris yang tampil. */
   function fillClipboard(data: DataTransfer | null): boolean {
     if (!range || !data) return false;
-    const { cols, rows, header } = rangeRows(range);
+    const { cols, rows, header } = rangeCells(sheet.rows, order, sheet.columns, range);
     const columns = cols.map((j) => sheet.columns[j] ?? { header: "" });
     const content = clipboardTable(header, rows, columns);
     data.setData("text/plain", content.text);
@@ -599,23 +622,44 @@ export function SheetPreview({
 
   function onPointerDown(e: React.PointerEvent) {
     pointerType.current = e.pointerType;
-    const pos = cellAt(e.target);
-    if (!pos || e.pointerType !== "mouse" || e.button !== 0) return;
+    const hit = hitAt(e.target);
+    if (!hit || e.pointerType !== "mouse" || e.button !== 0) return;
     wrapRef.current?.focus({ preventScroll: true });
-    dragging.current = true;
-    select(pos, e.shiftKey);
+    const { head } = hit;
+    onCorner.current = head === "all";
+    if (!head) {
+      dragging.current = "cells";
+      select(hit, e.shiftKey ? "click" : null);
+      return;
+    }
+    // Nomor baris dan judul kolom memilih seluruh baris atau kolom, seperti Excel.
+    const extend = e.shiftKey;
+    dragging.current = head === "col" ? "cols" : "rows";
+    setCiteError(null);
+    setSel((s) => headerSelect(head, hit, s, extend, lastRow, lastCol));
   }
 
   function onPointerOver(e: React.PointerEvent) {
-    const pos = dragging.current ? cellAt(e.target) : null;
-    if (pos) select(pos, true);
+    const mode = dragging.current;
+    const pos = mode ? hitAt(e.target) : null;
+    if (!mode || !pos) return;
+    if (pos.row !== 1) onCorner.current = false;
+    // Baris judul selalu terlihat. Selama tabel masih bisa bergulir ke atas, ujung pilihan mengikuti
+    // baris teratas yang terlihat (gulir di tepi), bukan melompat ke baris 1.
+    if (pos.row === 1 && mode !== "cols" && (wrapRef.current?.scrollTop ?? 0) > 0) return;
+    setSel((s) => s && dragTo(s, mode, pos));
   }
 
-  // Layar sentuh: ketuk sel awal, lalu sel akhir. Ketukan berikutnya mulai pilihan baru.
+  // Layar sentuh: ketuk sel (atau judul) awal, lalu yang akhir. Ketukan berikutnya mulai pilihan baru.
   function onClick(e: React.MouseEvent) {
-    const pos = cellAt(e.target);
+    const pos = hitAt(e.target);
     if (!pos || pointerType.current === "mouse") return;
     setCiteError(null);
+    const { head } = pos;
+    if (head) {
+      setSel((s) => headerTap(head, pos, s, lastRow, lastCol));
+      return;
+    }
     setSel((s) =>
       s && samePos(s.anchor, s.focus) && !samePos(s.anchor, pos) ? { anchor: s.anchor, focus: pos } : { anchor: pos, focus: pos },
     );
@@ -650,7 +694,7 @@ export function SheetPreview({
             col: Math.min(Math.max(from.col + arrow[1], 0), lastCol),
           }
         : { row: Math.min(2, lastRow), col: 0 };
-      select(next, e.shiftKey && !!from);
+      select(next, e.shiftKey && from ? "arrow" : null);
       requestAnimationFrame(() =>
         wrapRef.current
           ?.querySelector(`[data-cell="${next.row}:${next.col}"]`)
@@ -709,13 +753,15 @@ export function SheetPreview({
           onPointerOver={onPointerOver}
           onClick={onClick}
           onMouseDown={(e) => {
-            // Blok teks biasa dimatikan supaya seret memilih sel.
-            if (cellAt(e.target)) e.preventDefault();
+            // Blok teks biasa dimatikan supaya seret memilih sel, baris, atau kolom.
+            if (hitAt(e.target)) e.preventDefault();
           }}
         >
           <thead>
             <tr>
-              <th className="rownum">1</th>
+              <th className={cellClass("rownum", wholeRow(1) && "sel-head")} data-row={1}>
+                1
+              </th>
               {sheet.columns.map((c, j) => {
                 const filtered = view.filters.has(j);
                 const sorted = view.sort?.col === j ? view.sort.dir : null;
@@ -724,7 +770,11 @@ export function SheetPreview({
                   <th
                     key={j}
                     data-cell={`1:${j}`}
-                    className={cellClass(headerSel(j) && "sel", sel?.focus.row === 1 && sel.focus.col === j && "sel-focus")}
+                    className={cellClass(
+                      headerSel(j) && "sel",
+                      wholeCol(j) && "sel-head",
+                      sel?.focus.row === 1 && sel.focus.col === j && "sel-focus",
+                    )}
                   >
                     <span className="th-label">{c.header}</span>
                     <button
@@ -765,6 +815,7 @@ export function SheetPreview({
                   selLeft={inRange ? box.left : -1}
                   selRight={inRange ? box.right : -1}
                   focusCol={sel?.focus.row === viewRow ? sel.focus.col : -1}
+                  wholeRow={wholeRow(viewRow)}
                 />
               );
             })}
@@ -832,6 +883,8 @@ export function SheetPreview({
           )}
         </div>
       )}
+      {/* Satu baris tetap: petunjuk singkat saat belum ada pilihan, lalu status pilihan di tempat yang sama,
+          jadi tab sheet dan tabel tidak bergeser saat sel diklik. Rinciannya di tooltip. */}
       <div className="range-bar">
         <span id={statusId} className="range-status" aria-live="polite">
           {box ? (
@@ -845,11 +898,11 @@ export function SheetPreview({
               {filteredNames.length > 0 && " · "}
               {number.format(order.length)} dari {number.format(sheet.rows.length)} baris
             </>
-          ) : (
-            <>
-              <span className="hint-mouse">Klik sel untuk mengutip atau menyalin. Shift+klik atau seret untuk rentang, Ctrl+A semua.</span>
-              <span className="hint-touch">Ketuk sel untuk mengutip. Ketuk sel kedua untuk rentang.</span>
-            </>
+          ) : pending === null && (
+            <span className="sheet-hint" title="Klik sel untuk mengutip atau menyalin. Shift+klik atau seret untuk rentang. Nomor baris dan judul kolom memilih seluruh baris atau kolom; nomor 1 di pojok atau Ctrl+A memilih semua. Rumus dihitung saat file dibuka di Excel.">
+              {number.format(sheet.rows.length)} baris · <span className="hint-mouse">klik sel untuk mengutip</span>
+              <span className="hint-touch">ketuk sel untuk mengutip, ketuk sel kedua untuk rentang</span>
+            </span>
           )}
         </span>
         {!box && changed && (
@@ -883,13 +936,14 @@ export function SheetPreview({
           {citeError}
         </p>
       )}
-      <p className="preview-note">
-        {sheet.terpotong &&
-          `Sheet ini terlalu besar untuk dibaca semua: yang dibaca ${number.format(sheet.rows.length)} baris pertama; unduh file untuk melihat semuanya. `}
-        {order.length > MAX_ROWS &&
-          `Menampilkan ${number.format(MAX_ROWS)} dari ${number.format(order.length)} baris${view.filters.size ? " hasil filter" : ""}; filter mempersempit, Ctrl+A lalu Ctrl+C menyalin semuanya. `}
-        Rumus dihitung saat file dibuka di Excel.
-      </p>
+      {(sheet.terpotong || order.length > MAX_ROWS) && (
+        <p className="preview-note">
+          {sheet.terpotong &&
+            `Sheet ini terlalu besar untuk dibaca semua: yang dibaca ${number.format(sheet.rows.length)} baris pertama; unduh file untuk melihat semuanya. `}
+          {order.length > MAX_ROWS &&
+            `Menampilkan ${number.format(MAX_ROWS)} dari ${number.format(order.length)} baris${view.filters.size ? " hasil filter" : ""}; filter mempersempit, Ctrl+A lalu Ctrl+C menyalin semuanya.`}
+        </p>
+      )}
       {menu && (
         <FilterMenu
           key={`${index}:${menu.col}`}

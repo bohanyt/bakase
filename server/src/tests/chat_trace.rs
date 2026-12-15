@@ -120,10 +120,12 @@ async fn trace_keeps_header_like_free_text_and_an_uncut_final_answer() {
 
 pub(super) struct Mock {
     pub(super) requests: Arc<Mutex<Vec<Value>>>,
+    /// Diberi tanda saat permintaan kedua diterima, sebelum jawabannya ditahan oleh gate.
+    pub(super) arrived: Arc<tokio::sync::Notify>,
     server: tokio::task::JoinHandle<std::io::Result<()>>,
 }
 
-fn event(kind: &str, fields: Value) -> String {
+pub(super) fn event(kind: &str, fields: Value) -> String {
     let mut event = fields.as_object().unwrap().clone();
     event.insert("type".into(), json!(kind));
     format!("data: {}\n\n", Value::Object(event))
@@ -168,6 +170,8 @@ impl Mock {
         state.traces = turn_trace::Store::in_memory(state.db.clone());
         let requests = Arc::new(Mutex::new(Vec::new()));
         let observed = requests.clone();
+        let arrived = Arc::new(tokio::sync::Notify::new());
+        let signal = arrived.clone();
         let app = Router::new().route(
             "/openai/v1/responses",
             post(move |Json(request): Json<Value>| {
@@ -175,6 +179,9 @@ impl Mock {
                     let mut requests = observed.lock().unwrap();
                     let index = requests.len();
                     requests.push(request);
+                    if index == 1 {
+                        signal.notify_one();
+                    }
                     (index, rounds.len(), rounds[index].clone())
                 };
                 let gate = gate.clone();
@@ -202,7 +209,11 @@ impl Mock {
             }),
         );
         let server = tokio::spawn(async move { axum::serve(listener, app).await });
-        Self { requests, server }
+        Self {
+            requests,
+            arrived,
+            server,
+        }
     }
 }
 
@@ -553,6 +564,16 @@ async fn ordered_trace_preserves_dispatched_tool_results_and_cited_text_after_re
 }
 
 pub(super) async fn after_partial(app: &Router, cookie: &str, request: Value) -> (String, Body) {
+    chat_until(app, cookie, request, "Potongan uji.").await
+}
+
+/// Chat yang dibaca sampai `marker` muncul; sisa aliran dikembalikan untuk dibaca atau diputus.
+pub(super) async fn chat_until(
+    app: &Router,
+    cookie: &str,
+    request: Value,
+    marker: &str,
+) -> (String, Body) {
     let request = Request::post("/api/chat")
         .header(header::COOKIE, cookie)
         .header(header::CONTENT_TYPE, "application/json")
@@ -560,7 +581,7 @@ pub(super) async fn after_partial(app: &Router, cookie: &str, request: Value) ->
         .unwrap();
     let mut body = app.clone().oneshot(request).await.unwrap().into_body();
     let mut text = String::new();
-    while !text.contains("Potongan uji.") {
+    while !text.contains(marker) {
         let frame = body.frame().await.unwrap().unwrap();
         if let Some(data) = frame.data_ref() {
             text.push_str(std::str::from_utf8(data).unwrap());
@@ -858,6 +879,19 @@ async fn trace_commit_cannot_interrupt_sending_or_removing_feedback() {
     std::fs::remove_dir_all(dir).unwrap();
 }
 
+/// Langkah yang mulai berjalan. Dikirim sebelum teks, jadi sudah tercatat saat teksnya sampai.
+fn searching() -> String {
+    event(
+        "response.output_item.added",
+        json!({"output_index":0,"item":{"type":"function_call","call_id":"cari",
+            "name":"search_documents","arguments":""}}),
+    )
+}
+
+fn cancelled_step() -> Value {
+    json!([{"id":"cari","label":"Mencari di dokumen dibatalkan","done":true,"failed":true}])
+}
+
 #[tokio::test]
 async fn stop_and_shutdown_keep_partial_answer_and_running_model_span() {
     for shutdown in [false, true] {
@@ -868,7 +902,8 @@ async fn stop_and_shutdown_keep_partial_answer_and_running_model_span() {
                 event(
                     "response.created",
                     json!({"response":{"model":"vision-uji"}}),
-                ) + &answer("Potongan uji."),
+                ) + &searching()
+                    + &answer("Potongan uji."),
             ],
             true,
         )
@@ -905,7 +940,19 @@ async fn stop_and_shutdown_keep_partial_answer_and_running_model_span() {
             Some(&cookie),
         )
         .await;
-        assert_eq!(observed.body["messages"][1]["content"], "Potongan uji.");
+        let saved = &observed.body["messages"][1];
+        assert_eq!(saved["content"], "Potongan uji.");
+        // Hentikan dari browser bukan kegagalan; server yang berhenti tetap memotong jawaban.
+        let (flag, other, steps) = if shutdown {
+            ("partial", "stopped", cancelled_step())
+        } else {
+            let pending =
+                json!([{"id":"cari","label":"Mencari di dokumen…","done":false,"failed":false}]);
+            ("stopped", "partial", pending)
+        };
+        assert_eq!(saved[flag], true, "{saved}");
+        assert!(saved.get(other).is_none(), "{saved}");
+        assert_eq!(saved["steps"], steps);
     }
 }
 
@@ -915,7 +962,7 @@ async fn stream_error_and_empty_failure_are_saved_privately() {
     let _vision = Mock::start(
         &mut state,
         vec![
-            answer("Potongan uji."),
+            searching() + &answer("Potongan uji."),
             event(
                 "response.failed",
                 json!({"response":{"id":"resp-gagal","error":{"code":"uji"},"usage":{"input_tokens":2}}}),
@@ -954,6 +1001,12 @@ async fn stream_error_and_empty_failure_are_saved_privately() {
             observed.body["messages"].as_array().unwrap().len(),
             if expected.is_null() { 1 } else { 2 }
         );
+        if !expected.is_null() {
+            let saved = &observed.body["messages"][1];
+            assert_eq!(saved["partial"], true);
+            assert!(saved.get("stopped").is_none(), "{saved}");
+            assert_eq!(saved["steps"], cancelled_step());
+        }
     }
 }
 

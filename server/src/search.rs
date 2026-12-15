@@ -228,7 +228,8 @@ pub fn acl_labels(visibility: &Visibility) -> Vec<String> {
     }
 }
 
-/// Label yang boleh dibaca user biasa. Admin diperiksa tersendiri untuk Big Five.
+/// Label yang boleh dibaca user biasa. Admin diperiksa tersendiri untuk Big Five. Label Big Five
+/// hanya dari grant di sesi, bukan dari daftar departemen.
 fn readable_labels(user: &AuthUser) -> Option<Vec<String>> {
     if user.role == Role::Admin {
         return None;
@@ -238,9 +239,12 @@ fn readable_labels(user: &AuthUser) -> Option<Vec<String>> {
         user.departments
             .iter()
             .map(|d| d.trim())
-            .filter(|d| !d.is_empty())
+            .filter(|d| !d.is_empty() && !crate::acl::is_big_five(d))
             .map(|d| format!("dept:{}", d.to_ascii_lowercase())),
     );
+    if crate::acl::has_big_five(user) {
+        labels.push(BIG_FIVE_LABEL.into());
+    }
     Some(labels)
 }
 
@@ -597,6 +601,22 @@ impl DocIndex {
     /// Menghapus semua potongan satu dokumen (berlaku setelah commit).
     pub fn delete_document(&self, writer: &IndexWriter, doc_id: i64) {
         writer.delete_term(Term::from_field_u64(self.fields.doc_id, doc_id as u64));
+    }
+
+    /// ID semua potongan satu dokumen di snapshot pembaca, termasuk entri nama, urut.
+    pub(crate) fn chunk_ids(&self, doc_id: i64) -> Result<Vec<String>> {
+        let searcher = self.reader.searcher();
+        let term = Term::from_field_u64(self.fields.doc_id, doc_id as u64);
+        let query = TermQuery::new(term, IndexRecordOption::Basic);
+        let mut ids = Vec::new();
+        for address in searcher.search(&query, &DocSetCollector)? {
+            let doc: TantivyDocument = searcher.doc(address)?;
+            if let Some(id) = doc.get_first(self.fields.chunk_id).and_then(|v| v.as_str()) {
+                ids.push(id.to_owned());
+            }
+        }
+        ids.sort();
+        Ok(ids)
     }
 
     /// Snapshot index saat ini. Pencarian beberapa halaman memakai snapshot yang sama,
@@ -1106,6 +1126,7 @@ mod tests {
             email: "a@example.com".into(),
             name: "A".into(),
             departments: department.map(Into::into).into_iter().collect(),
+            big_five: false,
             role,
         }
     }
@@ -1158,6 +1179,23 @@ mod tests {
         );
         assert_eq!(readable_labels(&user(None, Role::User)).unwrap(), ["umum"]);
         assert!(readable_labels(&user(None, Role::Admin)).is_none());
+        // Label Big Five lama di departemen tidak membuka Big Five; grant sesi yang membukanya.
+        assert_eq!(
+            readable_labels(&user(Some(" Big Five "), Role::User)).unwrap(),
+            ["umum"]
+        );
+        let granted = AuthUser {
+            big_five: true,
+            ..user(Some("Review"), Role::User)
+        };
+        assert_eq!(
+            readable_labels(&granted).unwrap(),
+            ["umum", "dept:review", BIG_FIVE_LABEL]
+        );
+        assert_eq!(
+            acl_labels(&Visibility::Departemen(vec!["Big Five".into()])),
+            [BIG_FIVE_LABEL]
+        );
     }
 
     fn add(
@@ -1267,6 +1305,7 @@ mod tests {
             name: "Uji".into(),
             path: base.join("dokumen-uji-2099"),
             visibility: Visibility::Departemen(vec!["Review".into()]),
+            rujukan: false,
         });
         let dir = cfg.data_dir.join("index");
         std::fs::create_dir_all(&dir).unwrap();
@@ -1425,6 +1464,7 @@ mod tests {
                 user: user(Some("Review"), Role::User),
                 sources: std::sync::Arc::new(cfg.sources.clone()),
                 session: None,
+                bc_page: None,
             }),
         };
         let result = crate::agent::run_tool(
@@ -1537,7 +1577,7 @@ mod tests {
             &writer,
             2,
             &Visibility::Departemen(vec!["Review".into()]),
-            "Torsi baut uji tarik Review.",
+            "Torsi baut uji contoh Review.",
         );
         add(
             &index,
@@ -1582,7 +1622,7 @@ mod tests {
         assert!(ids(&user(Some("Review"), Role::User), "").is_empty());
 
         let admin = user(None, Role::Admin);
-        let id = chunk_id(2, 0, "Torsi baut uji tarik Review.");
+        let id = chunk_id(2, 0, "Torsi baut uji contoh Review.");
         let hit = index
             .chunk(&id, &user(Some("Review"), Role::User))
             .unwrap()

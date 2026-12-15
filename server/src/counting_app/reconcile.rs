@@ -521,9 +521,28 @@ fn read_on_hand(inputs: &Inputs, errors: &mut Vec<Issue>) -> HashMap<[String; 2]
 fn read_usages(inputs: &Inputs, errors: &mut Vec<Issue>) -> HashMap<[String; 3], Sum> {
     let mut totals = HashMap::<_, Sum>::new();
     for table in inputs.tables(Role::NextUsages) {
-        for (row, [site, item, batch, qty]) in
-            table.rows(["inventsiteid", "itemid", "inventbatchid", "qty"])
-        {
+        // Unduhan Inventory Transaction report punya kolom Direction. Hanya baris Issue yang dipakai;
+        // unduhan Direction All juga berisi Receipt.
+        let directional = table.has("direction");
+        let (mut issue_rows, mut other_rows) = (0, 0);
+        for (row, [site, item, batch, qty, direction]) in table.rows([
+            "inventsiteid",
+            "itemid",
+            "inventbatchid",
+            "qty",
+            "direction",
+        ]) {
+            if directional {
+                let direction = key(&text(direction));
+                if direction == "issue" {
+                    issue_rows += 1;
+                } else {
+                    if !direction.is_empty() {
+                        other_rows += 1;
+                    }
+                    continue;
+                }
+            }
             let [site, item, batch] = [site, item, batch].map(text);
             if site.is_empty() && item.is_empty() && batch.is_empty() {
                 continue;
@@ -531,7 +550,7 @@ fn read_usages(inputs: &Inputs, errors: &mut Vec<Issue>) -> HashMap<[String; 3],
                 errors.push(row_error(
                     table,
                     row,
-                    "INVENTSITEID dan ITEMID wajib diisi di NEXT_USAGES.",
+                    "Site (INVENTSITEID) dan ITEMID wajib diisi di NEXT_USAGES.",
                 ));
             } else if let Some(qty) = number(qty) {
                 totals
@@ -541,6 +560,13 @@ fn read_usages(inputs: &Inputs, errors: &mut Vec<Issue>) -> HashMap<[String; 3],
             } else {
                 errors.push(row_error(table, row, "QTY NEXT_USAGES harus berupa angka."));
             }
+        }
+        if issue_rows == 0 && other_rows > 0 {
+            errors.push(row_error(
+                table,
+                table.header_row,
+                "NEXT_USAGES tidak berisi baris Issue. Unduh lagi Inventory Transaction report dengan Direction Issue atau All.",
+            ));
         }
     }
     totals

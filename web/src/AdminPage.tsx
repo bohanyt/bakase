@@ -18,7 +18,7 @@ export default function AdminPage({
   onOpenChat: OpenChat;
 }) {
   return (
-    <div className={tab === "users" ? "page admin-users-page" : "page"}>
+    <div className={tab === "users" ? "page admin-page admin-users-page" : "page admin-page"}>
       <h2>Admin</h2>
       <div className="search-tabs admin-tabs" role="tablist">
         <button type="button" role="tab" aria-selected={tab === "users"} onClick={() => onTab("users")}>

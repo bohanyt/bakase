@@ -70,6 +70,7 @@ async fn eg2_search_stay_fast() -> Result<()> {
         id: 0,
         email: String::new(),
         name: String::new(),
+        big_five: false,
         role: Role::Admin,
         departments: vec![],
     };

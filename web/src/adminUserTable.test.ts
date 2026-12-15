@@ -1,13 +1,13 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
-  accessUpdate, accesses, approvalUpdate, compareUserText, DEFAULT_LAYOUT, filterUsers,
+  accessText, accessUpdate, accesses, approvalUpdate, compareUserText, DEFAULT_LAYOUT, filterUsers,
   loadUserLayout, moveColumn, NO_FILTERS, sameAccess, saveUserLayout, type AdminUserRow,
 } from "./adminUserTable.ts";
 
 const base: AdminUserRow = {
   id: 1, name: "Éka 10", email: "review@example.test", status: "active", role: "user",
-  department: "Review", departments: ["Operasional", "Review"], requested_department: null,
+  department: "Review", departments: ["Operasional", "Review"], requested_department: null, big_five: false,
 };
 const pending: AdminUserRow = {
   ...base, id: 2, name: "Eka 2", email: "baru@example.test", status: "pending",
@@ -38,6 +38,15 @@ test("perubahan akses mendukung payload ganda dan respons lama", () => {
   assert.deepEqual(accessUpdate(base, []), { departments: [] });
   assert.ok(sameAccess(["Review", "Operasional"], ["Operasional", "Review"]));
   assert.ok(!sameAccess(["Review", "Operasional"], ["Operasional"]));
+});
+
+test("Big Five dari ARCHIVE tidak ikut sebagai departemen maupun perubahan akses", () => {
+  const archive: AdminUserRow = { ...base, id: 4, email: "archive@example.test", big_five: true };
+  assert.deepEqual(accesses(archive), ["Operasional", "Review"]);
+  assert.equal(accessText(archive), "Operasional, Review");
+  assert.deepEqual(accessUpdate(archive, accesses(archive)), { departments: ["Operasional", "Review"] });
+  assert.deepEqual(approvalUpdate({ ...archive, status: "pending", departments: [], requested_department: "PPIC" }),
+    { status: "active", departments: ["PPIC"] });
 });
 
 test("persetujuan memberi akses yang diminta hanya bila belum ada akses yang ditetapkan", () => {

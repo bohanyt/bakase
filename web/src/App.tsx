@@ -1,6 +1,5 @@
 import type { ThreadMessageLike } from "@assistant-ui/react";
-import { ArrowLeftIcon, ListIcon } from "@phosphor-icons/react";
-import { useCallback, useEffect, useEffectEvent, useRef, useState, lazy, Suspense } from "react";
+import { useCallback, useEffect, useEffectEvent, useMemo, useRef, useState, lazy, Suspense } from "react";
 import type { AdminTab } from "./AdminPage";
 import { api, ApiError, SESSION_CHECK_EVENT, setTabUser, UNAUTHORIZED_EVENT, type AppCard, type AuthOptions, type User } from "./api";
 import { AuthScreen } from "./AuthScreen";
@@ -9,14 +8,20 @@ import { ChangePassword } from "./ChangePassword";
 import { ChatView } from "./ChatView";
 import { CiteContext } from "./citeContext";
 import { DocumentsPage } from "./DocumentsPage";
+import { hentikanUnggahan } from "./antreanFileSaya";
 import { FilesPage } from "./FilesPage";
 import { JembatanBrowser } from "./JembatanBrowser";
+import { MainHead } from "./MainHead";
+import { newChatKeepsDraft } from "./newChat";
 import { DocumentPreview } from "./DocumentPreview";
 import { FilePreview } from "./FilePreview";
 import { ExtensionDialog, ExtensionUpdateNotice, HelpMenu } from "./HelpMenu";
 import { extensionUpdateAvailable } from "./extensionVersion";
+import { InfoUpdateDialog, type InfoAnker, type InfoPembuka } from "./InfoUpdate";
+import { barisInfo, bukaInfo, gagalDilihat, hasilDilihat, perluMuatUlang, tutupInfo, urutanInfo, type InfoState, type InfoUpdate } from "./infoUpdateState";
 import { toThreadMessages, type ConversationDetail, type ConversationSummary } from "./messages";
 import { inPanel } from "./pageBridge";
+import { PageHeadContext, type PageHead } from "./pageHead";
 import { PreviewContext, ReloadAppContext, previewKey, type PreviewTarget } from "./previewContext";
 import { newQuote, quoteError, type Quote, type QuoteDraft } from "./quote";
 import { SelectionCite } from "./Quotes";
@@ -24,7 +29,6 @@ import { saveReloadDraft, takeReloadDraft, type DraftSnapshot } from "./reloadDr
 import { SearchDialog } from "./SearchDialog";
 import { SourcePreview } from "./SourcePreview";
 import { Sidebar, type Conversation, type SidePage } from "./Sidebar";
-import { ThemeToggle } from "./ThemeToggle";
 import "./App.css";
 
 type AdminPageModule = typeof import("./AdminPage");
@@ -143,10 +147,29 @@ function Shell({ user, authOptions, initialNotice, onLogout }: {
   const [quotes, setQuotes] = useState<Quote[]>([]);
 
   const [drawer, setDrawer] = useState(false);
+  const drawerButton = useRef<HTMLButtonElement>(null);
+  // Esc menutup drawer di layar sempit, sama seperti klik di luar, kecuali Esc itu sudah
+  // dipakai menu atau kolom di dalamnya. Fokus kembali ke tombol yang membukanya.
+  useEffect(() => {
+    if (!drawer) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key !== "Escape" || e.defaultPrevented) return;
+      if (!window.matchMedia("(max-width: 800px)").matches) return;
+      setDrawer(false);
+      drawerButton.current?.focus();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [drawer]);
   // Aplikasi yang boleh dipakai user ini; menu Aplikasi hanya tampil kalau ada.
   const [apps, setApps] = useState<AppCard[]>([]);
+  // Halaman yang dibuka dari halaman lain; di panel judul dan tombol kembalinya ada di kepala.
+  const [pageHead, setPageHead] = useState<PageHead | null>(null);
+  const headSlot = useMemo(() => ({ set: setPageHead, shown: panel }), [panel]);
   // Pekerjaan rapat yang dibuka dari File Saya.
   const [bukaRapat, setBukaRapat] = useState<string | null>(null);
+  // Upload File Saya hidup di luar halaman, jadi dihentikan saat user ini keluar.
+  useEffect(() => hentikanUnggahan, []);
   useEffect(() => {
     let active = true;
     api<AppCard[]>("/api/apps")
@@ -156,6 +179,56 @@ function Shell({ user, authOptions, initialNotice, onLogout }: {
       active = false;
     };
   }, [user.id]);
+  // Info Update: daftar dan popup. Fokus kembali ke elemen pembuka yang tetap ada.
+  const [infoState, setInfoState] = useState<InfoState>({ info: null, open: null });
+  const [infoAnker, setInfoAnker] = useState<InfoAnker | null>(null);
+  const infoFocus = useRef<HTMLElement | null>(null);
+  const [infoUrutan] = useState(urutanInfo);
+  // Diambil saat masuk, lalu lagi saat tab kembali dibuka (paling sering sekali per menit), supaya
+  // update yang dicatat selagi tab terbuka tetap muncul.
+  useEffect(() => {
+    let active = true;
+    let dimuat = 0;
+    const muat = () => {
+      dimuat = Date.now();
+      const berlaku = infoUrutan.mulaiDaftar();
+      api<InfoUpdate>("/api/info-update")
+        .then((info) => {
+          if (active && berlaku()) setInfoState((s) => ({ ...s, info }));
+        })
+        .catch(() => {});
+    };
+    const onVisible = () => {
+      if (document.visibilityState === "visible" && perluMuatUlang(dimuat, Date.now())) muat();
+    };
+    muat();
+    document.addEventListener("visibilitychange", onVisible);
+    return () => {
+      active = false;
+      document.removeEventListener("visibilitychange", onVisible);
+    };
+  }, [user.id, infoUrutan]);
+  function openInfoUpdate({ anchor, tempat, returnFocus }: InfoPembuka) {
+    infoFocus.current = returnFocus;
+    // Di layar sempit (laci menu, panel extension) popup jadi dialog modal selebar layar.
+    const sempit = window.matchMedia("(max-width: 800px)").matches;
+    setInfoAnker(anchor && !sempit ? { el: anchor, tempat } : null);
+    setInfoState(bukaInfo);
+    infoUrutan.tandai();
+    api<InfoUpdate>("/api/info-update/dilihat", { body: {} })
+      .then((info) => {
+        infoUrutan.tandai();
+        setInfoState((s) => hasilDilihat(s, info));
+      })
+      .catch(() => {
+        infoUrutan.tandai();
+        setInfoState(gagalDilihat);
+      });
+  }
+  function closeInfoUpdate(fokusKembali: boolean) {
+    setInfoState(tutupInfo);
+    if (fokusKembali) infoFocus.current?.focus({ preventScroll: true });
+  }
   const [searchOpen, setSearchOpen] = useState(false);
   const [notice, setNotice] = useState(initialNotice);
   const [error, setError] = useState<string | null>(null);
@@ -182,6 +255,7 @@ function Shell({ user, authOptions, initialNotice, onLogout }: {
     const onKey = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === "k") {
         e.preventDefault();
+        setDrawer(false);
         setSearchOpen(true);
       }
     };
@@ -271,6 +345,11 @@ function Shell({ user, authOptions, initialNotice, onLogout }: {
   function newChat() {
     cancelLoading();
     setFocus(null);
+    if (newChatKeepsDraft(view, activeRef.current)) {
+      setView("chat");
+      setDrawer(false);
+      return;
+    }
     setView("chat");
     activeRef.current = null;
     setActiveId(null);
@@ -479,6 +558,10 @@ function Shell({ user, authOptions, initialNotice, onLogout }: {
         page={view === "documents" || view === "files" || view === "apps" ? view : null}
         onPage={(page) => (setView(page), setDrawer(false), setBukaRapat(null))}
         showApps={apps.length > 0}
+        infoUpdate={barisInfo(infoState, panel)}
+        // Popup desktop terbuka (dari baris ini atau dari menu Bantuan): klik barisnya menutup popup.
+        infoTerbuka={!!infoState.open && infoAnker !== null}
+        onInfoUpdate={openInfoUpdate}
         onAdmin={() => (setView("admin"), setDrawer(false))}
         onPassword={() => (setView("password"), setDrawer(false))}
         onLogout={logout}
@@ -503,25 +586,35 @@ function Shell({ user, authOptions, initialNotice, onLogout }: {
       {drawer && <div className="scrim" onClick={() => setDrawer(false)} />}
 
       <PreviewContext.Provider value={setPreview}>
+      <PageHeadContext.Provider value={headSlot}>
       <main className="main">
-        <header className="main-head">
-          <button type="button" className="icon-btn mobile-only" aria-label="Buka menu" onClick={() => setDrawer(true)}>
-            <ListIcon size={20} />
-          </button>
-          {view !== "chat" && (
-            <button type="button" className="text-btn back" onClick={() => setView("chat")}>
-              <ArrowLeftIcon size={16} /> Kembali ke chat
-            </button>
-          )}
-          <span className="head-spacer" />
-          <HelpMenu
-            whatsapp={authOptions?.support_whatsapp}
-            canInstall={!!extensionVersion && !panel && viewport > 800}
-            onInstall={openExtensionDialog}
-          />
-          <ThemeToggle />
-        </header>
+        <MainHead
+          panel={panel}
+          title={view === "chat" ? conversations.find((c) => c.id === activeId)?.title : pageHead?.title}
+          head={view === "chat" ? null : pageHead}
+          menuRef={drawerButton}
+          onMenu={() => setDrawer(true)}
+          onChat={view === "chat" ? undefined : () => setView("chat")}
+          backWide={collapsed}
+          help={
+            <HelpMenu
+              whatsapp={authOptions?.support_whatsapp}
+              canInstall={!!extensionVersion && !panel && viewport > 800}
+              onInstall={openExtensionDialog}
+              onInfoUpdate={openInfoUpdate}
+            />
+          }
+        />
 
+        {infoState.open && (
+          <InfoUpdateDialog
+            info={infoState.info}
+            baru={infoState.open.baru}
+            gagal={!!infoState.open.gagal}
+            anker={infoAnker}
+            onClose={closeInfoUpdate}
+          />
+        )}
         {extensionVersion && installing && (
           <ExtensionDialog version={extensionVersion} onClose={() => setInstalling(false)} />
         )}
@@ -616,6 +709,7 @@ function Shell({ user, authOptions, initialNotice, onLogout }: {
           </div>
         )}
       </main>
+      </PageHeadContext.Provider>
       </PreviewContext.Provider>
       {preview && (
         <ReloadAppContext.Provider value={reloadApp}>
@@ -664,6 +758,10 @@ function Shell({ user, authOptions, initialNotice, onLogout }: {
           onOpenSource={(source) => {
             setSearchOpen(false);
             setPreview({ type: "source", source });
+          }}
+          onOpenFile={(file) => {
+            setSearchOpen(false);
+            setPreview({ type: "file", file });
           }}
           onClose={() => setSearchOpen(false)}
         />

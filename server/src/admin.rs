@@ -26,6 +26,8 @@ pub struct UserRow {
     requested_department: Option<String>,
     department: Option<String>,
     departments: Vec<String>,
+    /// Grant Big Five dari impor ARCHIVE. Bukan departemen dan tidak diubah di sini.
+    big_five: bool,
     role: String,
     status: String,
     created_at: i64,
@@ -38,23 +40,29 @@ pub async fn list_users(
     let rows = state
         .db
         .call(|c| {
-            let mut stmt = c.prepare(
-                "SELECT id, email, name, requested_department, department, role, status, created_at, departments
-                 FROM users_with_access WHERE id <> ?1
-                 ORDER BY CASE status WHEN 'pending' THEN 0 WHEN 'active' THEN 1 ELSE 2 END, created_at DESC",
-            )?;
+            let mut stmt = c.prepare(&format!(
+                "SELECT u.id, u.email, u.name, u.requested_department, u.department, u.role, u.status,
+                        u.created_at, u.departments, {}
+                 FROM users_with_access u WHERE u.id <> ?1
+                 ORDER BY CASE u.status WHEN 'pending' THEN 0 WHEN 'active' THEN 1 ELSE 2 END, u.created_at DESC",
+                crate::auth::BIG_FIVE_ACCOUNT
+            ))?;
             let rows = stmt
                 .query_map([crate::archive::SYSTEM_ID], |r| {
                     Ok(UserRow {
                         id: r.get(0)?,
                         email: r.get(1)?,
                         name: r.get(2)?,
-                        requested_department: r.get(3)?,
+                        // Label lama dari slot lama dibaca seperti hasil migrasi startup.
+                        requested_department: r
+                            .get::<_, Option<String>>(3)?
+                            .and_then(|d| access::current_departments(vec![d]).pop()),
                         department: r.get(4)?,
                         role: r.get(5)?,
                         status: r.get(6)?,
                         created_at: r.get(7)?,
-                        departments: access::from_row(r, 8)?,
+                        departments: access::current_departments(access::from_row(r, 8)?),
+                        big_five: r.get(9)?,
                     })
                 })?
                 .collect::<Result<Vec<_>, _>>()?;
@@ -104,7 +112,6 @@ pub async fn update_user(
     let departments = match (req.departments, req.department.as_deref().map(str::trim)) {
         (Some(_), Some(_)) => return Err(ApiError::bad_request("Kirim satu pilihan akses.")),
         (Some(mut departments), None) => {
-            departments.retain(|d| !crate::acl::is_big_five(d));
             for department in &mut departments {
                 *department = canonical_department(department, &state.auth.departments)?;
             }
@@ -170,11 +177,6 @@ pub async fn update_user(
                 ],
             )?;
             // Perubahan hak akses berlaku segera: sesi lama dihapus.
-            let departments = departments.map(|mut departments| {
-                departments.extend(cur_departments.iter().filter(|d| crate::acl::is_big_five(d)).cloned());
-                access::sort_departments(&mut departments);
-                departments
-            });
             if let Some(departments) = departments.filter(|d| *d != cur_departments) {
                 access::replace(&tx, id, &departments)?;
             } else if new_status != cur_status || new_role != cur_role {

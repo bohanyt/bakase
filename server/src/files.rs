@@ -69,11 +69,11 @@ pub fn read_xlsx_tool() -> Value {
     json!({
         "type": "function",
         "name": "read_xlsx",
-        "description": "Baca baris tertentu dari lampiran Excel (.xlsx, .xlsm, .xls) atau file Excel buatan Bakase di percakapan ini. Untuk menyaring atau menghitung pakai hitung_xlsx, jangan membaca semua baris. Sel rumus .xlsx dan .xlsm menyertakan nilai tersimpan jika masih berlaku. Lampiran .xls hanya berisi nilai tersimpan. Hasilnya per halaman dengan nomor baris Excel; baris 1 adalah header. Kalau ada next_from_row, panggil lagi dengan from_row itu untuk halaman berikutnya.",
+        "description": "Baca baris tertentu dari lampiran Excel (.xlsx, .xlsm, .xls) atau file Excel buatan Bakase di percakapan ini atau di File Saya. Untuk menyaring atau menghitung pakai hitung_xlsx, jangan membaca semua baris. Sel rumus .xlsx dan .xlsm menyertakan nilai tersimpan jika masih berlaku. Lampiran .xls hanya berisi nilai tersimpan. Hasilnya per halaman dengan nomor baris Excel; baris 1 adalah header. Kalau ada next_from_row, panggil lagi dengan from_row itu untuk halaman berikutnya.",
         "parameters": {
             "type": "object",
             "properties": {
-                "file_id": { "type": "string", "description": "Id file dari riwayat percakapan" },
+                "file_id": { "type": "string", "description": "Id file dari riwayat percakapan atau dari hasil File Saya" },
                 "sheet": { "type": "string", "description": "Nama sheet; kosong berarti sheet pertama" },
                 "from_row": { "type": "integer", "description": "Baris Excel pertama yang dibaca, minimal 2" }
             },
@@ -1357,7 +1357,9 @@ impl FileStore {
     }
 
     /// Isi terstruktur untuk tool yang sudah memegang percakapan dari giliran yang sah.
-    /// Setelah transfer ke arsip, file tetap dapat dibaca oleh giliran pemilik asal.
+    /// Setelah transfer ke arsip, file tetap dapat dibaca oleh giliran pemilik asal. Lampiran
+    /// di File Saya milik user (File Saya) juga bisa dibuka dari percakapan lain, selama masih ada
+    /// di percakapan miliknya dan tidak dihapus dari File Saya.
     pub async fn load(&self, id: &str) -> Option<(String, Value)> {
         let FileStore::User {
             db,
@@ -1377,12 +1379,17 @@ impl FileStore {
                 use rusqlite::OptionalExtension;
                 Ok(c.query_row(
                     "SELECT f.kind, f.spec, f.source_areas, f.provenance_version FROM files f
-                     WHERE f.id = ?1 AND f.conversation_id = ?3 AND (
+                     WHERE f.id = ?1 AND ((f.conversation_id = ?3 AND (
                          f.user_id = ?2 OR (f.user_id = ?4 AND EXISTS (
                              SELECT 1 FROM archived_conversations
                              WHERE conversation_id = ?3 AND original_user_id = ?2
                          ))
-                     )",
+                     )) OR (f.user_id = ?2 AND f.disembunyikan_at IS NULL
+                         AND EXISTS (SELECT 1 FROM file_teks t WHERE t.file_id = f.id)
+                         AND EXISTS (
+                             SELECT 1 FROM conversations c
+                             WHERE c.id = f.conversation_id AND c.user_id = ?2
+                         )))",
                     rusqlite::params![id, user_id, conversation_id, crate::archive::SYSTEM_ID],
                     |r| {
                         Ok((
@@ -1418,7 +1425,7 @@ impl FileStore {
         let (kind, spec) = self
             .load(id)
             .await
-            .ok_or("File tidak ditemukan di percakapan ini. Pakai id file dari riwayat.")?;
+            .ok_or("File tidak ditemukan di percakapan ini atau di File Saya. Pakai id file dari riwayat atau dari hasil File Saya.")?;
         let spec = self.refresh_excel_upload(id, &kind, spec).await?;
         Ok((kind, spec))
     }
@@ -1629,12 +1636,13 @@ pub async fn reserve_pending(
 }
 
 /// Total ukuran file milik user `?1` (lihat `Quota::bytes`): miliknya sendiri, ditambah file
-/// percakapannya yang sudah diarsipkan ke akun sistem.
+/// percakapannya yang sudah diarsipkan ke akun sistem. File yang dihapus dari File Saya tidak
+/// dihitung lagi walaupun salinannya tetap ada di arsip IT.
 const USED_BYTES: &str = "SELECT
-    (SELECT coalesce(sum(size), 0) FROM files WHERE user_id = ?1)
+    (SELECT coalesce(sum(size), 0) FROM files WHERE user_id = ?1 AND disembunyikan_at IS NULL)
   + (SELECT coalesce(sum(f.size), 0) FROM archived_conversations a
        JOIN files f ON f.conversation_id = a.conversation_id
-     WHERE a.original_user_id = ?1 AND f.user_id = -1)";
+     WHERE a.original_user_id = ?1 AND f.user_id = -1 AND f.disembunyikan_at IS NULL)";
 
 /// Total ukuran file milik `user_id` (lihat `Quota::bytes`).
 pub async fn used_bytes(db: &Db, user_id: i64) -> anyhow::Result<i64> {
@@ -1758,7 +1766,14 @@ pub async fn cleanup_orphans(db: Db, dir: PathBuf) {
     match result {
         Ok(rows) => {
             for (id, user_id, kind) in &rows {
-                let _ = tokio::fs::remove_file(path_of(&dir, *user_id, id, kind)).await;
+                // Barisnya sudah hilang, jadi file yang gagal dihapus tidak dicoba lagi:
+                // catat supaya terlihat di log.
+                match tokio::fs::remove_file(path_of(&dir, *user_id, id, kind)).await {
+                    Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                        tracing::warn!("file yatim {id}.{kind} gagal dihapus: {e}");
+                    }
+                    _ => {}
+                }
             }
             if !rows.is_empty() {
                 tracing::info!("{} file yatim dibersihkan", rows.len());
@@ -1884,6 +1899,8 @@ pub struct MyFile {
     pub conversation_title: String,
     /// Diunggah user sebagai lampiran; selain itu dibuat Bakase.
     pub upload: bool,
+    /// Diupload langsung dari File Saya, bukan dari chat (File Saya).
+    pub langsung: bool,
 }
 
 /// File terbaru yang ditampilkan di File Saya.
@@ -1893,15 +1910,15 @@ const MY_FILES_LIMIT: i64 = 1000;
 const MY_FILES: &str = "SELECT f.id, f.name, f.kind, f.size, f.created_at, c.id, c.title,
         CASE WHEN m.role IS NOT NULL THEN m.role = 'user'
              ELSE COALESCE(json_extract(f.spec, '$.lampiran'), 0) = 1 END,
-        f.source_areas, f.provenance_version
+        f.source_areas, f.provenance_version, c.perpustakaan
      FROM files f
      JOIN conversations c ON c.id = f.conversation_id AND c.user_id = f.user_id
      LEFT JOIN messages m ON m.id = f.message_id
-     WHERE f.user_id = ?1 AND f.name <> ''
+     WHERE f.user_id = ?1 AND f.name <> '' AND f.disembunyikan_at IS NULL
      ORDER BY f.created_at DESC, f.rowid DESC";
 
-/// `GET /api/files`: file di percakapan milik user, terbaru dulu. Lampiran yang belum dikirim
-/// dan percakapan yang sudah dipindah ke arsip tidak ikut. Lampiran tertaut ke pesan user,
+/// `GET /api/files`: file di percakapan milik user, terbaru dulu. Lampiran yang belum dikirim,
+/// file yang dihapus dari File Saya, dan percakapan yang sudah dipindah ke arsip tidak ikut. Lampiran tertaut ke pesan user,
 /// file buatan Bakase ke jawaban; kalau pesannya sudah tidak ada, tanda `lampiran` di isi
 /// file yang dipakai.
 pub async fn list(
@@ -1926,6 +1943,7 @@ pub async fn list(
                         conversation_id: r.get(5)?,
                         conversation_title: r.get(6)?,
                         upload: r.get(7)?,
+                        langsung: r.get(10)?,
                     });
                     if files.len() == MY_FILES_LIMIT as usize {
                         break;

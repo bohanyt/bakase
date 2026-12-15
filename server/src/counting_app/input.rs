@@ -20,8 +20,17 @@ pub(super) enum Role {
 
 const REQUIRED: [Role; 4] = [Role::Counting, Role::Legacy, Role::Product, Role::OnHand];
 
+/// Judul kolom unduhan portal laporan ERP dan judul kolom query lama yang isinya sama. Setelah
+/// tabel dikenali, judul lama ditambahkan ke kolom yang sama supaya pembacaan cukup satu jalur.
+const ALIASES: [(Role, &str, &str); 3] = [
+    (Role::Product, "productname", "name"),
+    (Role::NextUsages, "site", "inventsiteid"),
+    (Role::NextUsages, "batchnumber", "inventbatchid"),
+];
+
 fn detect(columns: &HashMap<String, u32>) -> Option<Role> {
     let has = |headers: &[&str]| headers.iter().all(|header| columns.contains_key(*header));
+    let has_any = |headers: &[&str]| headers.iter().any(|header| columns.contains_key(*header));
     if has(&[
         "journal",
         "itemnumber",
@@ -35,7 +44,8 @@ fn detect(columns: &HashMap<String, u32>) -> Option<Role> {
         && (has(&["batch_number"]) || has(&["lotnumber", "packno"]))
     {
         Some(Role::Legacy)
-    } else if has(&["itemid", "name", "namealias", "custshortname"]) {
+    } else if has(&["itemid", "namealias", "custshortname"]) && has_any(&["name", "productname"]) {
+        // Released Products report di portal laporan ERP memakai PRODUCTNAME untuk NAME.
         Some(Role::Product)
     } else if has(&["itemnumber", "site", "warehouse", "batchnumber", "on-hand"]) {
         Some(Role::OnHand)
@@ -47,6 +57,10 @@ fn detect(columns: &HashMap<String, u32>) -> Option<Role> {
         } else {
             None
         }
+    } else if has(&["site", "itemid", "batchnumber", "qty", "direction"]) {
+        // Inventory Transaction report di portal laporan ERP. Arah transaksi ada di kolom Direction,
+        // jadi unduhan Issue maupun All bisa dipakai; baris selain Issue dilewati saat dibaca.
+        Some(Role::NextUsages)
     } else {
         None
     }
@@ -62,6 +76,10 @@ pub(super) struct Table {
 }
 
 impl Table {
+    pub fn has(&self, header: &str) -> bool {
+        self.columns.contains_key(header)
+    }
+
     pub fn rows<const N: usize>(
         &self,
         headers: [&str; N],
@@ -294,7 +312,15 @@ fn add_tables<IO: Read + Seek>(
                 .collect();
             detect(&columns).map(|role| (role, row + 1, columns))
         });
-        if let Some((role, header_row, columns)) = detected {
+        if let Some((role, header_row, mut columns)) = detected {
+            for (alias_role, alias, name) in ALIASES {
+                if alias_role == role
+                    && !columns.contains_key(name)
+                    && let Some(&col) = columns.get(alias)
+                {
+                    columns.insert(name.to_owned(), col);
+                }
+            }
             inputs.tables.push(Table {
                 role,
                 name: file.name.clone(),

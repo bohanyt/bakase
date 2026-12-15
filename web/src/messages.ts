@@ -21,6 +21,8 @@ export type SourceRef = {
   handwriting?: number[] | "belum_dicek";
   sheet?: string;
   image?: { key: string; place: string; similar: boolean };
+  /** File Saya milik user yang dikutip, bukan dokumen Sumber Data. */
+  file?: { id: string; size: number };
 };
 
 /** Judul sumber untuk ditampilkan. */
@@ -44,8 +46,10 @@ export type StoredMessage = {
   reasoning: string | null;
   steps: Step[];
   sources?: SourceRef[];
-  /** Jawaban berhenti sebelum selesai. */
+  /** Jawaban terpotong karena gagal sebelum selesai. */
   partial?: boolean;
+  /** Jawaban dihentikan user. */
+  stopped?: boolean;
 };
 
 export type ConversationDetail = {
@@ -67,9 +71,19 @@ export type AnswerMeta = {
   files?: FileRef[];
   sources?: SourceRef[];
   partial?: boolean;
+  /** Dihentikan user, menurut server setelah dimuat ulang. */
+  stopped?: boolean;
   /** Lampiran di pesan user. */
   attachments?: FileRef[];
 };
+
+/** Cara jawaban berakhir untuk baris status. Jawaban yang dihentikan, di layar ini (`cancelled`) atau
+ * menurut server, tampil netral. Lama jawaban hanya untuk jawaban yang selesai utuh; untuk jawaban
+ * yang dihentikan, waktu di server bisa jauh lebih lama dari yang dilihat user. */
+export function answerEnd(custom: AnswerMeta | undefined, cancelled: boolean) {
+  const stopped = cancelled || custom?.stopped === true;
+  return { stopped, durationMs: stopped || custom?.partial ? undefined : custom?.durationMs };
+}
 
 /** Pesan dari server ke bentuk yang dipakai assistant-ui. */
 export function toThreadMessages(messages: StoredMessage[]): ThreadMessageLike[] {
@@ -86,6 +100,7 @@ export function toThreadMessages(messages: StoredMessage[]): ThreadMessageLike[]
             steps: m.steps,
             sources: m.sources ?? [],
             partial: m.partial,
+            stopped: m.stopped,
           };
     // Pemikiran yang tersimpan dipasang lagi sebagai bagian "Pemikiran" di atas jawaban.
     const content = m.reasoning
@@ -160,9 +175,21 @@ export function kindLabel(kind: string): string {
   return "File";
 }
 
-/** Halaman PDF pertama yang dikutip, untuk gambar kecil di samping jawaban. */
+/** Halaman PDF pertama yang dikutip, untuk gambar halaman di samping jawaban dan di kartu sumber. */
 export function thumbnailSource(sources: readonly SourceRef[] | undefined): SourceRef | undefined {
   return sources?.find((source) => source.kind === "pdf" && source.page !== null && !source.image);
+}
+
+/** Dokumen yang dikutip jawaban, untuk tombol "N sumber". Gambar sudah tampil di galeri, dan
+ * potongan di letak yang sama cukup sekali. */
+export function listedSources(sources: readonly SourceRef[]): SourceRef[] {
+  const seen = new Set<string>();
+  return sources.filter((source) => {
+    const key = `${source.file?.id ?? source.doc_id}:${source.page}:${source.sheet}`;
+    if (source.image || seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
 }
 
 /** Letak potongan di dokumen: "hal. 3" untuk PDF, "slide 3" untuk presentasi. */

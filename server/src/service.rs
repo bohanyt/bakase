@@ -2,7 +2,7 @@
 //!
 //! - `service install [--akun DOMAIN\user] [--nama NAMA] [config.toml]` memasang service "Bakase"
 //!   yang jalan otomatis saat Windows menyala dan dinyalakan ulang kalau berhenti karena error.
-//!   `--nama` dipakai untuk slot deploy tanpa downtime (misalnya APPHub-A dan APPHub-B),
+//!   `--nama` dipakai untuk slot deploy tanpa downtime (misalnya Bakase-A dan Bakase-B),
 //!   masing-masing dengan config dan port sendiri.
 //!   Service memakai akun Windows (bawaan: user yang menjalankan perintah) supaya key Azure
 //!   di Credential Manager akun itu terbaca. Password akun diminta sekali dan hanya
@@ -35,7 +35,7 @@ use windows_sys::Win32::System::Services::{
 };
 
 /// Nama service bawaan kalau `--nama` tidak diisi.
-pub const DEFAULT_NAME: &str = "APPHub";
+pub const DEFAULT_NAME: &str = "Bakase";
 const DESCRIPTION: &str =
     "Asisten kantor Example Corp (Bakase). Dipasang dengan `rag-hub-server service install`.";
 /// Log yang lebih besar dari ini dipindah ke `rag-hub.1.log` saat service mulai.
@@ -601,14 +601,14 @@ mod tests {
 
     #[test]
     fn slot_names_are_checked() {
-        for ok in ["APPHub", "APPHub-A", "APPHub_B2"] {
+        for ok in ["Bakase", "Bakase-A", "Bakase_B2"] {
             assert!(check_name(ok).is_ok(), "{ok}");
         }
         for bad in ["", "Demo Service", "a/b", "x;y", &"n".repeat(65)] {
             assert!(check_name(bad).is_err(), "{bad}");
         }
-        assert_eq!(display_name("APPHub"), "Bakase");
-        assert_eq!(display_name("APPHub-A"), "Bakase (APPHub-A)");
+        assert_eq!(display_name("Bakase"), "Bakase");
+        assert_eq!(display_name("Bakase-A"), "Bakase (Bakase-A)");
     }
 
     #[test]

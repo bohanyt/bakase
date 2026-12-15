@@ -19,7 +19,7 @@ export interface HasilChatWa {
   dibaca: number;
 }
 
-/** Gagal dari extension, dengan kode singkat untuk laporan ke hub (tanpa isi chat). */
+/** Gagal dari extension, dengan kode singkat untuk laporan ke server (tanpa isi chat). */
 export class GagalWa extends Error {
   readonly kode: string;
   constructor(message: string, kode: string) {

@@ -104,14 +104,18 @@ export function pengaturanAwal(preview: Preview): Settings {
   };
 }
 
+/** Masalah satu file, tanpa menyebut namanya (dipakai di baris file itu sendiri). */
+export function masalahFile(file: File): string | null {
+  if (!/\.xlsx?$/i.test(file.name)) return "Harus berformat .xlsx atau .xls.";
+  if (!file.size) return "File kosong.";
+  if (file.size > FILE_LIMIT) return "Melebihi 6 MiB.";
+  return null;
+}
+
 export function masalahUnggahan(files: File[]): string | null {
   if (files.length > 6) return "Pilih maksimal 6 file Excel.";
-  for (const file of files) {
-    if (!/\.xlsx?$/i.test(file.name)) return `${file.name} harus berformat .xlsx atau .xls.`;
-    if (!file.size) return `${file.name} kosong.`;
-    if (file.size > FILE_LIMIT) return `Ukuran ${file.name} melebihi 6 MiB.`;
-  }
-  return null;
+  const salah = files.find((file) => masalahFile(file));
+  return salah ? `${salah.name}: ${masalahFile(salah)}` : null;
 }
 
 async function fileData(file: File) {
@@ -127,12 +131,15 @@ export function tutupCounting(id: string) {
   return api<void>(`${SESSIONS}/${id}`, { method: "DELETE" });
 }
 
-export async function unggahCounting(files: File[]) {
+/** `onKemajuan` menerima jumlah file yang sudah terkirim; sama dengan jumlah file saat tabel diperiksa. */
+export async function unggahCounting(files: File[], onKemajuan?: (terkirim: number) => void) {
   const { id } = await api<{ id: string }>(SESSIONS, { method: "POST" });
   try {
     for (const [slot, file] of files.entries()) {
+      onKemajuan?.(slot);
       await api<void>(`${SESSIONS}/${id}/files/${slot}`, { method: "PUT", body: await fileData(file) });
     }
+    onKemajuan?.(files.length);
     const preview = await api<Preview>(`${SESSIONS}/${id}/inspect`, { method: "POST" });
     return { id, preview };
   } catch (error) {

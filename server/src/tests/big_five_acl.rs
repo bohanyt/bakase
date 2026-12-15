@@ -50,8 +50,8 @@ async fn fixture() -> (Arc<AppState>, std::path::PathBuf, i64, String) {
 }
 
 /// Satu dokumen ARCHIVE di sumber Big Five. Akses Big Five user datang dari grant dan sesi
-/// Microsoft. Label `Big Five` yang tersimpan di `user_departments` (`stored_label`) bisa ada
-/// karena admin mempertahankannya, tetapi sesi selalu membuangnya.
+/// Microsoft. Label `Big Five` lama di `user_departments` (`stored_label`) dihapus saat startup,
+/// tetapi kalau masih ada, sesi membuangnya dan label itu tidak memberi akses.
 async fn fixture_with(
     title: &str,
     document: Vec<u8>,
@@ -228,7 +228,8 @@ async fn derived_content_checks_current_areas_in_every_reader() {
                 id: user,
                 email: email.clone(),
                 name: "Uji".into(),
-                departments: vec!["Big Five".into()],
+                departments: vec![],
+                big_five: true,
                 role: acl::Role::Admin,
             },
             session: auth::token_hash(cookie.split_once('=').unwrap().1),
@@ -387,7 +388,7 @@ async fn compaction_summary_checks_its_own_provenance() {
 async fn a_running_turn_stops_before_releasing_output_from_a_revoked_tool_result() {
     let (mut state, root, user, email) = fixture().await;
     let gate = Arc::new(tokio::sync::Notify::new());
-    let _vision = Mock::gated(
+    let vision = Mock::gated(
         &mut state,
         vec![
             tool("list_documents", json!({"source":"Big Five"})),
@@ -398,11 +399,11 @@ async fn a_running_turn_stops_before_releasing_output_from_a_revoked_tool_result
     )
     .await;
     let cookie = microsoft_cookie(&state, user, &email, &email).await;
-    let sse = revoke_after_first_tool(&state, cookie, &gate, "Daftar dokumen uji.").await;
+    let sse = revoke_after_first_tool(&state, cookie, &vision, &gate, "Daftar dokumen uji.").await;
     assert!(sse.contains(ACCESS_CHANGED_MESSAGE));
     assert!(!sse.contains(PROTECTED));
     assert!(!sse.contains("event: delta"));
-    drop(state);
+    drop((vision, state));
     let _ = std::fs::remove_dir_all(root);
 }
 
@@ -411,6 +412,7 @@ async fn a_running_turn_stops_before_releasing_output_from_a_revoked_tool_result
 async fn revoke_after_first_tool(
     state: &Arc<AppState>,
     cookie: String,
+    vision: &Mock,
     gate: &tokio::sync::Notify,
     message: &str,
 ) -> String {
@@ -428,9 +430,22 @@ async fn revoke_after_first_tool(
         .unwrap();
     let mut body = res.into_body();
     let mut sse = String::new();
-    while !sse.contains("event: step") {
-        let frame = body.frame().await.unwrap().unwrap().into_data().unwrap();
-        sse.push_str(std::str::from_utf8(&frame).unwrap());
+    // Cabut grant setelah model menerima permintaan kedua. Semua pemeriksaan akses sebelum
+    // permintaan itu sudah lewat, dan model menahan jawabannya sampai gate dibuka. Menunggu
+    // event SSE saja berlomba dengan pemeriksaan di awal putaran berikutnya.
+    let arrived = vision.arrived.notified();
+    tokio::pin!(arrived);
+    loop {
+        tokio::select! {
+            () = &mut arrived => break,
+            frame = body.frame() => {
+                let Some(frame) = frame else {
+                    panic!("giliran selesai sebelum permintaan kedua: {sse}");
+                };
+                let frame = frame.unwrap().into_data().unwrap();
+                sse.push_str(std::str::from_utf8(&frame).unwrap());
+            }
+        }
     }
     revoke(state).await;
     gate.notify_one();
@@ -455,6 +470,7 @@ async fn session_tools(state: &AppState, cookie: &str) -> agent::ToolContext {
             user,
             sources: state.sources.clone(),
             session: Some(auth::token_hash(token)),
+            bc_page: None,
         }),
     }
 }
@@ -538,7 +554,7 @@ async fn hitung_xlsx_in_a_chat_turn_stops_after_the_grant_is_revoked() {
     )
     .await;
     let cookie = microsoft_cookie(&state, user, &email, &email).await;
-    let sse = revoke_after_first_tool(&state, cookie, &gate, "Jumlahkan rekap uji.").await;
+    let sse = revoke_after_first_tool(&state, cookie, &vision, &gate, "Jumlahkan rekap uji.").await;
     assert!(sse.contains(ACCESS_CHANGED_MESSAGE), "{sse}");
     assert!(!sse.contains("Excel dihitung"));
     assert!(!sse.contains("event: delta"));

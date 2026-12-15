@@ -29,6 +29,7 @@
 }
 
 .pdf-text-layer span {
+  /* Tetap: ukuran dari pdf.js supaya lapisan teks pas di atas gambar halaman. */
   font-size: calc(var(--total-scale-factor) * var(--min-font-size) * var(--font-height));
   transform: rotate(var(--rotate, 0deg)) scaleX(var(--scale-x, 1)) scale(calc(1 / var(--min-font-size)));
 }

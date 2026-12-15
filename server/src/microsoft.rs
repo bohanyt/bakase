@@ -493,9 +493,13 @@ fn private(response: impl IntoResponse) -> Response {
 
 pub async fn start(
     State(state): State<Arc<AppState>>,
+    auth::Device(device): auth::Device,
     jar: CookieJar,
     Json(request): Json<Start>,
 ) -> Response {
+    if let Err(error) = state.limiter.take_microsoft_start(&device) {
+        return private(error);
+    }
     let Some(settings) = state.auth.microsoft.as_ref().filter(|m| m.enabled) else {
         return private(StatusCode::NOT_FOUND);
     };

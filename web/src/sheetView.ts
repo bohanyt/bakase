@@ -1,5 +1,8 @@
-// Tampilan sheet di pratinjau: format sel, filter dan urutan per kolom ala Excel, dan isi
-// clipboard yang ditempel rapi ke Excel 2016/365 maupun Word. Tanpa React supaya bisa dites.
+// Tampilan sheet di pratinjau: format sel, filter dan urutan per kolom ala Excel, pilihan sel,
+// baris, dan kolom, dan isi clipboard yang ditempel rapi ke Excel 2016/365 maupun Word. Tanpa
+// React supaya bisa dites.
+
+import { rangeBounds, type CellPos } from "./quote.ts";
 
 export type Cell = string | number | boolean | null;
 export type ViewColumn = { header: string; format?: string | null };
@@ -122,6 +125,130 @@ export function distinctValues(
     const detail = typeof value === "number" ? String(value).replace(".", ",") : typeof value === "boolean" ? "logika" : "teks";
     return { value, label: `${label} (${detail})`, count };
   });
+}
+
+/** Pilihan di tabel. Baris 1 adalah judul kolom; baris r ≥ 2 adalah baris tampil ke-(r - 1).
+ * `all`: sampai baris tampil terakhir, juga yang tidak digambar (Ctrl+A, pojok kiri atas, judul
+ * kolom). `focus` tetap di baris yang digambar supaya panah sesudahnya tidak melompat. `kind`:
+ * dipilih dari nomor baris atau judul kolom; `anchor` ada di ujung jauhnya, jadi Shift+klik
+ * memperluas dari sel aktif (lihat `activeCell`). */
+export type SheetSelection = { anchor: CellPos; focus: CellPos; all?: boolean; kind?: "rows" | "cols" };
+export type Bounds = ReturnType<typeof rangeBounds>;
+/** Judul yang ditekan: nomor baris, judul kolom, atau nomor baris 1 di pojok kiri atas. */
+export type Head = "row" | "col" | "all";
+export type DragMode = "cells" | "rows" | "cols";
+
+/** Seluruh baris `from` sampai `to`. Sel aktif di kolom pertama, seperti Excel. */
+export function selectRows(from: number, to: number, lastCol: number): SheetSelection {
+  return { anchor: { row: from, col: lastCol }, focus: { row: to, col: 0 }, kind: "rows" };
+}
+
+/** Seluruh kolom `from` sampai `to`, termasuk baris yang tidak digambar. Sel aktif di judulnya. */
+export function selectColumns(from: number, to: number, lastRow: number): SheetSelection {
+  return { anchor: { row: lastRow, col: from }, focus: { row: 1, col: to }, all: true, kind: "cols" };
+}
+
+function selectAll(lastRow: number, lastCol: number): SheetSelection {
+  return { ...selectRows(1, lastRow, lastCol), all: true };
+}
+
+/** Sel aktif tempat Shift+klik mulai, seperti Excel: kolom A di baris awal pilihan baris, judul
+ * kolom awal pilihan kolom, atau sel awal pilihan biasa. */
+export function activeCell(current: SheetSelection): CellPos {
+  const { anchor, kind } = current;
+  return kind === "rows" ? { row: anchor.row, col: 0 } : kind === "cols" ? { row: 1, col: anchor.col } : anchor;
+}
+
+/** Shift+klik sel: rentang biasa dari sel aktif sampai sel itu. */
+export function clickExtend(current: SheetSelection, at: CellPos): SheetSelection {
+  return { anchor: activeCell(current), focus: at };
+}
+
+/** Shift+panah: ujung pilihan bergeser satu sel. Bergeser ke samping tidak membuang baris yang
+ * tidak digambar (setelah Ctrl+A, pojok, atau judul kolom). */
+export function arrowExtend(current: SheetSelection, at: CellPos): SheetSelection {
+  const next: SheetSelection = { ...current, focus: at };
+  if (!(current.all && at.row === current.focus.row)) delete next.all;
+  return next;
+}
+
+/** Tekan judul dengan mouse. Shift memperluas dari sel aktif pilihan sekarang. Pojok kiri atas
+ * (nomor baris 1) memilih semua; seret dari situ memilih baris 1 sampai kursor. */
+export function headerSelect(
+  head: Head,
+  at: CellPos,
+  current: SheetSelection | null,
+  extend: boolean,
+  lastRow: number,
+  lastCol: number,
+): SheetSelection {
+  const from = extend && current ? activeCell(current) : undefined;
+  if (head === "col") return selectColumns(from?.col ?? at.col, at.col, lastRow);
+  if (head === "row" || from) return selectRows(from?.row ?? at.row, at.row, lastCol);
+  return selectAll(lastRow, lastCol);
+}
+
+/** Ketuk judul di layar sentuh: ketukan pertama memilih baris atau kolom itu, ketukan judul kedua
+ * membuat rentang dari yang pertama, ketukan berikutnya mulai lagi (sama seperti ketuk sel). */
+export function headerTap(
+  head: Head,
+  at: CellPos,
+  current: SheetSelection | null,
+  lastRow: number,
+  lastCol: number,
+): SheetSelection {
+  const b = current && rangeBounds(current.anchor, current.focus);
+  const oneRow = b && !current?.all && b.top === b.bottom && b.left === 0 && b.right === lastCol ? b.top : null;
+  const oneCol = b && current?.all && b.top === 1 && b.left === b.right ? b.left : null;
+  if (head === "col") return selectColumns(oneCol !== null && oneCol !== at.col ? oneCol : at.col, at.col, lastRow);
+  const fromRow = oneRow !== null && oneRow !== at.row ? oneRow : null;
+  if (head === "row" || fromRow !== null) return selectRows(fromRow ?? at.row, at.row, lastCol);
+  return selectAll(lastRow, lastCol);
+}
+
+/** Seret sesudah menekan sel, nomor baris, atau judul kolom: pilihan melebar sampai kursor.
+ * Selama kursor masih di baris 1 sesudah menekan pojok, semua tetap terpilih. */
+export function dragTo(current: SheetSelection, mode: DragMode, at: CellPos): SheetSelection {
+  const { anchor, focus } = current;
+  if (mode === "rows") {
+    if (current.all ? at.row === 1 : focus.row === at.row) return current;
+    return selectRows(anchor.row, at.row, anchor.col);
+  }
+  if (mode === "cols") return focus.col === at.col ? current : selectColumns(anchor.col, at.col, anchor.row);
+  return focus.row === at.row && focus.col === at.col ? current : { anchor, focus: at };
+}
+
+/** Rentang yang dikutip dan disalin. Dengan `all` sampai baris tampil terakhir (`lastShown`). */
+export function selectionRange(sel: SheetSelection, lastShown: number): Bounds {
+  const box = rangeBounds(sel.anchor, sel.focus);
+  return sel.all ? { ...box, bottom: lastShown } : box;
+}
+
+/** Judul yang ditandai terpilih, seperti Excel: nomor baris yang seluruh barisnya terpilih dan
+ * judul kolom yang seluruh kolomnya terpilih. */
+export function selectedHeads(range: Bounds, lastShown: number, lastCol: number) {
+  return {
+    rows: range.left === 0 && range.right === lastCol ? range : null,
+    cols: range.top === 1 && range.bottom === lastShown ? range : null,
+  };
+}
+
+/** Isi rentang menurut urutan tampilan (`order`: indeks ke `rows` setelah filter dan urutan),
+ * termasuk baris yang tidak digambar. `header` diisi kalau baris judul ikut dipilih. */
+export function rangeCells(
+  rows: readonly (readonly Cell[])[],
+  order: readonly number[],
+  columns: readonly ViewColumn[],
+  b: Bounds,
+): { cols: number[]; rows: Cell[][]; header: string[] | null } {
+  const cols = Array.from({ length: b.right - b.left + 1 }, (_, i) => b.left + i);
+  const picked: Cell[][] = [];
+  for (let r = Math.max(b.top, 2); r <= b.bottom; r++) {
+    const row = rows[order[r - 2]] ?? [];
+    picked.push(cols.map((j) => row[j] ?? null));
+  }
+  const header = b.top === 1 ? cols.map((j) => columns[j]?.header ?? "") : null;
+  return { cols, rows: picked, header };
 }
 
 const HTML_ESCAPES: Record<string, string> = { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;" };

@@ -1,4 +1,5 @@
 import { isImageKind } from "./attachment.ts";
+import { calendarDate, fullDateTime, longDate } from "./time.ts";
 
 export function isSourceImage(kind: string) {
   return isImageKind(kind) || kind === "bmp";
@@ -10,6 +11,20 @@ export function sourcePreviewPage(stored: number | null, indexed?: number | null
 
 /** Kode server untuk potongan yang sudah berganti padahal dokumennya masih boleh dibaca. */
 export const CHUNK_GONE = 410;
+
+/** Halaman Microsoft Learn untuk potongan docs resmi Business Central; alamat lain diabaikan. */
+export function learnLink(link: string | null | undefined): string | null {
+  return typeof link === "string" && link.startsWith("https://learn.microsoft.com/") ? link : null;
+}
+
+/** Lisensi docs resmi Microsoft yang disadur sumber rujukan. */
+export const CC_BY_LICENSE = "https://creativecommons.org/licenses/by/4.0/";
+
+/** Atribusi untuk potongan dari sumber rujukan (`rujukan` dari server): selalu tampil, dengan
+ * tautan Learn kalau ada. `null` untuk sumber biasa. */
+export function referenceNote(rujukan: boolean | undefined, tautan: string | null | undefined): { learn: string | null } | null {
+  return rujukan === true ? { learn: learnLink(tautan) } : null;
+}
 
 /** Catatan di atas PDF asli saat potongan yang dikutip gagal dimuat. Potongan yang sudah
  * berganti berarti halaman yang tampil berasal dari file terbaru, jadi tidak boleh terbaca
@@ -61,6 +76,26 @@ export type DocumentItem = {
   /** Status `salinan`: judul file yang isinya sama dan ikut dicari. */
   copy_of?: string | null;
 };
+
+const DATE_FROM: Record<string, string> = {
+  judul: "dari judul",
+  isi: "dari isi",
+  metadata: "dari metadata file",
+  archive: "dari tanggal upload ARCHIVE",
+};
+
+/** Tanggal dokumen kalau diketahui (asalnya di tooltip); kalau tidak, tanggal file diubah. */
+export function rowDate(doc: DocumentItem): { text: string; tip: string } | null {
+  const date = calendarDate(doc.doc_date);
+  if (date) {
+    const text = longDate(date);
+    const from = doc.doc_date_from ? DATE_FROM[doc.doc_date_from] : undefined;
+    return { text, tip: [`Tanggal dokumen ${text}`, from].filter(Boolean).join(" · ") };
+  }
+  const seconds = Math.floor(doc.modified / 1000);
+  if (seconds <= 0) return null;
+  return { text: `diubah ${longDate(new Date(seconds * 1000))}`, tip: `Diubah ${fullDateTime(seconds)}` };
+}
 
 export type DocumentList = {
   documents: DocumentItem[];

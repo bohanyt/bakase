@@ -26,6 +26,7 @@ fn person() -> AuthUser {
         name: "Uji".into(),
         email: String::new(),
         departments: vec!["Operasional".into()],
+        big_five: false,
         role: Role::User,
     }
 }
@@ -214,6 +215,7 @@ async fn semantic_filters_access_before_ranking_and_cites_semantic_only_content(
             user: person(),
             sources: state.sources.clone(),
             session: None,
+            bc_page: None,
         }),
     };
     let call = ToolCall {

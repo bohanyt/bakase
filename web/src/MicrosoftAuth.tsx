@@ -5,7 +5,12 @@ import { currentTheme } from "./theme";
 
 import { COPY, type Status } from "./microsoftLogin";
 
-const ERROR_STATUSES: readonly Status[] = ["wrong", "unavailable", "invalid", "disabled", "linked", "admin", "pilot"];
+const ERROR_STATUSES: readonly Status[] = ["wrong", "unavailable", "busy", "invalid", "disabled", "linked", "admin", "pilot"];
+
+/** Dilempar saat server menolak karena batas percobaan masuk (429). */
+class TooManyStarts extends Error {}
+
+const failedStatus = (error: unknown): Status => error instanceof TooManyStarts ? "busy" : "unavailable";
 const FLOW_MS = 10 * 60 * 1000;
 
 function startMicrosoft(pilot: boolean, tab: boolean, signal: AbortSignal) {
@@ -24,6 +29,7 @@ function startMicrosoft(pilot: boolean, tab: boolean, signal: AbortSignal) {
     }),
     signal,
   }).then(async (response) => {
+    if (response.status === 429) throw new TooManyStarts();
     if (!response.ok) throw new Error();
     const { url } = await response.json() as { url: string };
     if (!signal.aborted) location.assign(url);
@@ -65,8 +71,8 @@ export function MicrosoftAuth({ pilot, panel, tab, initial, visible, legacyMessa
     // Strict Mode cancels the first setup before the request begins.
     queueMicrotask(() => {
       if (control.signal.aborted) return;
-      void startMicrosoft(pilot, true, control.signal).catch(() => {
-        if (!control.signal.aborted) setStatus("unavailable");
+      void startMicrosoft(pilot, true, control.signal).catch((error: unknown) => {
+        if (!control.signal.aborted) setStatus(failedStatus(error));
       });
     });
     return () => control.abort();
@@ -121,8 +127,8 @@ export function MicrosoftAuth({ pilot, panel, tab, initial, visible, legacyMessa
     const control = new AbortController();
     fetchStart.current = control;
     setStatus("redirect");
-    void startMicrosoft(pilot, tab, control.signal).catch(() => {
-      if (!control.signal.aborted) setStatus("unavailable");
+    void startMicrosoft(pilot, tab, control.signal).catch((error: unknown) => {
+      if (!control.signal.aborted) setStatus(failedStatus(error));
     });
   }
 
@@ -175,11 +181,11 @@ export function MicrosoftAuth({ pilot, panel, tab, initial, visible, legacyMessa
   }
   return (
     <>
-      {legacyMessage && <p className="ms-callout">Kalau dulu kamu masuk dengan password, sekarang gunakan akun Microsoft kantor dan riwayatmu tetap ada.</p>}
       <button className="auth-submit ms-action" type="button" data-microsoft-primary onClick={begin}>
         <MicrosoftLogo /> Masuk dengan Microsoft
       </button>
       <p className="ms-center">Gunakan akun Microsoft kantor.</p>
+      {legacyMessage && <p className="ms-callout">Kalau dulu kamu masuk dengan password, sekarang gunakan akun Microsoft kantor dan riwayatmu tetap ada.</p>}
       {children}
     </>
   );

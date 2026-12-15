@@ -100,6 +100,8 @@ pub struct AuthUser {
     pub email: String,
     pub name: String,
     pub departments: Vec<String>,
+    /// Grant Big Five dari impor ARCHIVE yang berlaku untuk sesi Microsoft ini. Bukan departemen.
+    pub big_five: bool,
     pub role: Role,
 }
 
@@ -121,8 +123,9 @@ pub(crate) fn is_big_five(label: &str) -> bool {
     label.trim().eq_ignore_ascii_case(BIG_FIVE)
 }
 
+/// Label `Big Five` di daftar departemen tidak pernah memberi akses; hanya grant di sesi.
 pub(crate) fn has_big_five(user: &AuthUser) -> bool {
-    user.departments.iter().any(|d| is_big_five(d))
+    user.big_five
 }
 
 /// Dokumen tanpa label dianggap tertutup; hanya admin yang bisa melihatnya,
@@ -156,6 +159,7 @@ mod tests {
             email: "a@example.com".into(),
             name: "A".into(),
             departments: departments.iter().map(|d| d.to_string()).collect(),
+            big_five: false,
             role,
         }
     }
@@ -171,8 +175,17 @@ mod tests {
         let tanpa_dept = user(&[], Role::User);
         let admin = user(&[], Role::Admin);
 
-        let big_five = user(&["Big Five", "Review"], Role::User);
-        let admin_big_five = user(&["Big Five"], Role::Admin);
+        let big_five = AuthUser {
+            big_five: true,
+            ..user(&["Review"], Role::User)
+        };
+        let admin_big_five = AuthUser {
+            big_five: true,
+            ..user(&[], Role::Admin)
+        };
+        // Label lama di daftar departemen tanpa grant sesi.
+        let stale_label = user(&["Big Five", "Review"], Role::User);
+        let admin_stale_label = user(&["Big Five"], Role::Admin);
         let ganda = user(&["Review", "Operasional"], Role::User);
         let umum = user(&["Umum"], Role::User);
 
@@ -202,6 +215,10 @@ mod tests {
             (&review, None, false),
             (&review, Some(dept(&["Big Five"])), false),
             (&big_five, Some(dept(&[" big five "])), true),
+            (&big_five, Some(dept(&["Review"])), true),
+            (&big_five, Some(dept(&["Operasional"])), false),
+            (&stale_label, Some(dept(&["Big Five"])), false),
+            (&admin_stale_label, Some(dept(&["Big Five"])), false),
             (&admin, Some(dept(&["Big Five"])), false),
             (&admin_big_five, Some(dept(&["Big Five"])), true),
             (&admin, None, true),

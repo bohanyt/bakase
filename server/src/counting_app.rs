@@ -75,9 +75,8 @@ pub fn router() -> Router<Arc<AppState>> {
         .layer(Extension(Sessions::default()))
 }
 
-/// Departemen akses yang membuka Counting app untuk user selain admin. Departemen ini tidak
-/// dipakai folder dokumen mana pun, jadi admin bisa mencentangnya per orang tanpa membuka dokumen.
-pub const DEPARTEMEN: &str = "Counting app";
+/// Departemen yang membuka Counting app untuk user selain admin, seperti Laporan IT mengikuti IT.
+pub const DEPARTEMEN: &str = "PPIC";
 
 pub fn boleh(role: Role, departemen: &[String]) -> bool {
     role == Role::Admin
@@ -86,7 +85,7 @@ pub fn boleh(role: Role, departemen: &[String]) -> bool {
             .any(|d| d.trim().eq_ignore_ascii_case(DEPARTEMEN))
 }
 
-/// User yang boleh memakai Counting app: admin atau pemegang departemen `DEPARTEMEN`.
+/// User yang boleh memakai Counting app: admin atau anggota departemen `DEPARTEMEN`.
 struct Pengguna(AuthUser);
 
 impl FromRequestParts<Arc<AppState>> for Pengguna {

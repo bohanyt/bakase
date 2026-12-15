@@ -40,6 +40,7 @@ fn principal() -> AuthUser {
         email: String::new(),
         name: String::new(),
         departments: vec![],
+        big_five: false,
         role: Role::Admin,
     }
 }
@@ -218,8 +219,12 @@ pub async fn cli(command: &str, args: &[String]) -> Result<()> {
             );
         }
     }
-    let cfg = Config::load(&crate::config_path(config))
+    let mut cfg = Config::load(&crate::config_path(config))
         .map_err(|_| anyhow!("Config evaluasi gagal dibaca atau tidak valid."))?;
+    if !preparing {
+        // Sama dengan pencarian chat tanpa filter: sumber rujukan tidak ikut.
+        cfg.sources.retain(|source| !source.rujukan);
+    }
     let dir = cfg.data_dir.join("eval");
     let set = dir.join(SET);
     if preparing {

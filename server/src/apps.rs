@@ -46,6 +46,16 @@ pub fn visible(user: &AuthUser) -> Vec<&'static AppCard> {
     APPS.iter().filter(|app| allowed(app, user)).collect()
 }
 
+/// `id` ada di daftar aplikasi.
+pub fn dikenal(id: &str) -> bool {
+    APPS.iter().any(|app| app.id == id)
+}
+
+/// `user` boleh memakai aplikasi `id`, dengan aturan yang sama dengan halaman Aplikasi.
+pub fn boleh_dipakai(id: &str, user: &AuthUser) -> bool {
+    APPS.iter().any(|app| app.id == id && allowed(app, user))
+}
+
 /// `GET /api/apps`
 pub async fn list(user: AuthUser) -> Json<Vec<&'static AppCard>> {
     Json(visible(&user))
@@ -61,6 +71,7 @@ mod tests {
             email: "alex@example.com".into(),
             name: "Alex".into(),
             departments: vec!["IT".into()],
+            big_five: false,
             role,
         }
     }
@@ -76,10 +87,11 @@ mod tests {
 
         it.departments = vec!["IT Support".into()];
         assert!(visible(&it).is_empty());
-        it.departments = vec![" counting app ".into()];
+        it.departments = vec![" ppic ".into()];
         let ids: Vec<_> = visible(&it).iter().map(|a| a.id).collect();
         assert_eq!(ids, ["counting-app"]);
-        it.departments = vec!["Counting".into(), "app".into()];
+        // Label lama per orang tidak lagi membuka Counting app.
+        it.departments = vec!["Counting app".into()];
         assert!(visible(&it).is_empty());
         it.role = Role::Admin;
         it.departments.clear();

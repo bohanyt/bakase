@@ -22,7 +22,7 @@ const WA_WEB = LAPORAN_IT + "/wa-web";
 type Cepat = "kemarin" | "akhir-pekan" | "tujuh-hari";
 const CEPAT: [Cepat, string][] = [["kemarin", "Kemarin"], ["akhir-pekan", "Jumat–Minggu"], ["tujuh-hari", "7 hari"]];
 
-/** Dokumen satu tarikan untuk laporan ke hub: yang terambil dan yang tidak per alasan. */
+/** Dokumen satu tarikan untuk laporan ke server: yang terambil dan yang tidak per alasan. */
 interface StatDokumen { diambil: number; gagal: Record<string, number> }
 /** Chat dan urutan tanggal dari tarikan terakhir di rentang ini, untuk Tarik ulang. */
 export interface TarikanTerakhir { chats: string[]; urutan: string[] | null }
@@ -44,9 +44,9 @@ async function gantiPekerjaan(id: string): Promise<string> {
   }
 }
 
-/** Baris di atas daftar chat: penjelasan isi daftar dan Tarik ulang (memuat ulang daftar di
- * rentang yang sama). Daftar memuat chat yang aktif sejak tanggal awal, karena WhatsApp Web hanya
- * memberi tanggal pesan terakhir; pesan di luar rentang dibuang saat diproses. */
+/** Baris di atas daftar chat: jumlah chat dan Tarik ulang (memuat ulang daftar di rentang yang
+ * sama). Daftar memuat chat yang aktif sejak tanggal awal, karena WhatsApp Web hanya memberi tanggal
+ * pesan terakhir; pesan di luar rentang dibuang saat diproses. */
 export function KepalaDaftar({ sejak, jumlah, memuat, disabled, onUlang }: {
   sejak: string;
   jumlah: number;
@@ -58,7 +58,7 @@ export function KepalaDaftar({ sejak, jumlah, memuat, disabled, onUlang }: {
     <div className="laporan-wa-bawah">
       <p className="laporan-meta">
         {jumlah
-          ? `${jumlah} chat aktif sejak ${sejak}. Tanggal di kanan adalah pesan terakhirnya.`
+          ? `${jumlah} chat aktif sejak ${sejak}.`
           : `Tidak ada chat yang aktif sejak ${sejak}.`}
       </p>
       <button type="button" className="laporan-tombol" disabled={disabled} onClick={onUlang}>
@@ -77,6 +77,30 @@ export function UlangProses({ jumlah, rentang, disabled, onUlang }: { jumlah: nu
       </p>
       <button type="button" className="laporan-tombol" disabled={disabled} onClick={onUlang}>Proses ulang {jumlah} chat</button>
     </div>
+  );
+}
+
+/** Satu chat di daftar: nama utuh di baris pertama, pesan terakhir dan "belum dibaca" di bawahnya. */
+export function BarisChat({ chat, dicentang, disabled, onCentang }: {
+  chat: ChatWa;
+  dicentang: boolean;
+  disabled: boolean;
+  onCentang: (centang: boolean) => void;
+}) {
+  return (
+    <label className="laporan-wa-chat">
+      <input type="checkbox" checked={dicentang} disabled={disabled} onChange={(e) => onCentang(e.target.checked)} />
+      <span className="laporan-wa-teks">
+        <span className="laporan-wa-nama">{chat.nama}</span>
+        {(chat.terakhir || chat.belumDibaca) && (
+          <span className="laporan-meta">
+            {chat.terakhir && "terakhir " + labelTanggal(chat.terakhir)}
+            {chat.terakhir && chat.belumDibaca && " · "}
+            {chat.belumDibaca && <span className="laporan-ragu">belum dibaca</span>}
+          </span>
+        )}
+      </span>
+    </label>
   );
 }
 
@@ -249,26 +273,29 @@ export function TarikWhatsApp({
   }
 
   const sibuk = tahap !== "diam";
+  // Selama daftar chat tampil, kemajuan dan Batal ada di baris Proses yang menempel di bawah.
+  const kemajuan = (
+    <div className="laporan-wa-progres" role="status">
+      <span>{progres}</span>
+      <button type="button" className="laporan-tautan" onClick={() => batal.current?.()}>Batal</button>
+    </div>
+  );
   const lama = chats?.filter((c) => pilihanLama.includes(c.nama)) ?? [];
   const lain = chats?.filter((c) => !pilihanLama.includes(c.nama)) ?? [];
 
   function barisChat(c: ChatWa) {
     return (
-      <label key={c.nama} className="laporan-wa-chat">
-        <input
-          type="checkbox"
-          checked={centang.has(c.nama)}
-          disabled={sibuk}
-          onChange={(e) => setCentang((s) => {
-            const baru = new Set(s);
-            if (e.target.checked) baru.add(c.nama); else baru.delete(c.nama);
-            return baru;
-          })}
-        />
-        <span className="laporan-wa-nama">{c.nama}</span>
-        {c.belumDibaca && <span className="laporan-meta">belum dibaca</span>}
-        {c.terakhir && <span className="laporan-meta">terakhir {labelTanggal(c.terakhir)}</span>}
-      </label>
+      <BarisChat
+        key={c.nama}
+        chat={c}
+        dicentang={centang.has(c.nama)}
+        disabled={sibuk}
+        onCentang={(dicentang) => setCentang((s) => {
+          const baru = new Set(s);
+          if (dicentang) baru.add(c.nama); else baru.delete(c.nama);
+          return baru;
+        })}
+      />
     );
   }
 
@@ -282,6 +309,8 @@ export function TarikWhatsApp({
         <input type="date" aria-label="Dari tanggal" value={dari} max={sampai} disabled={sibuk} onChange={(e) => ubahRentang({ dari: e.target.value, sampai })} />
         <span className="laporan-meta">sampai</span>
         <input type="date" aria-label="Sampai tanggal" value={sampai} min={dari} disabled={sibuk} onChange={(e) => ubahRentang({ dari, sampai: e.target.value })} />
+      </div>
+      <div className="laporan-wa-cepat">
         {CEPAT.map(([jenis, label]) => {
           const r = rentangCepat(jenis);
           return (
@@ -318,21 +347,18 @@ export function TarikWhatsApp({
         <p className="laporan-meta">Chat yang belum dibaca akan ditandai terbaca di WhatsApp (centang biru) saat ditarik.</p>
       )}
       {chats && chats.length > 0 && (
-        <div className="laporan-wa-bawah">
-          <p className="laporan-meta">
-            Hanya pesan {labelRentang(dari, sampai)} yang diambil. Isi chat baru dikirim ke hub untuk chat yang dicentang; chat lain tidak keluar dari browser ini.
-          </p>
-          <button type="button" className="laporan-tombol utama" disabled={sibuk || centang.size === 0} onClick={() => void proses()}>
-            Proses {centang.size} chat
-          </button>
-        </div>
+        <>
+          <p className="laporan-meta">Isi chat baru dikirim ke server untuk chat yang dicentang; chat lain tidak keluar dari browser ini.</p>
+          {/* Menempel di bawah supaya Proses tetap terlihat walau daftarnya panjang. */}
+          <div className="laporan-bawah">
+            {tahap === "menarik" ? kemajuan : <span className="laporan-meta">Pesan {labelRentang(dari, sampai)} saja</span>}
+            <button type="button" className="laporan-tombol utama" disabled={sibuk || centang.size === 0} onClick={() => void proses()}>
+              Proses {centang.size} chat
+            </button>
+          </div>
+        </>
       )}
-      {tahap === "menarik" && (
-        <div className="laporan-wa-progres" role="status">
-          <span>{progres}</span>
-          <button type="button" className="laporan-tautan" onClick={() => batal.current?.()}>Batal</button>
-        </div>
-      )}
+      {tahap === "menarik" && !chats?.length && kemajuan}
       {hasil && hasil.length > 0 && (
         <ul className="laporan-wa-hasil">
           {hasil.map((h) => (

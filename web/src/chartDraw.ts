@@ -44,8 +44,8 @@ function tokens(): Tokens {
     bg: v("--bg"),
     font: root.fontFamily,
     base: parseFloat(root.fontSize),
-    // 0.75rem, ukuran label sumbu di grafik Pemakaian.
-    small: parseFloat(root.fontSize) * 0.75,
+    // Token --fs-12 (dalam rem) diubah ke px, sama dengan label sumbu grafik Pemakaian.
+    small: parseFloat(v("--fs-12")) * parseFloat(root.fontSize),
   };
 }
 
@@ -148,7 +148,8 @@ export function drawChart(canvas: HTMLCanvasElement, tip: HTMLElement, spec: Cha
   const colors = spec.type === "pie" ? spec.labels.map((_, i) => t.series[i % t.series.length]) : t.series;
   const tooltip = { enabled: false, external: htmlTooltip(tip, spec, colors) };
   const axis = {
-    x: { grid: { display: false }, border: { color: t.muted }, ticks: { color: t.faint } },
+    // Label sumbu x tidak dimiringkan; di layar sempit Chart.js melewati sebagian label.
+    x: { grid: { display: false }, border: { color: t.muted }, ticks: { color: t.faint, maxRotation: 0 } },
     y: {
       beginAtZero: spec.type === "bar",
       grid: { color: t.line },

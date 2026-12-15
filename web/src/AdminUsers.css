@@ -11,7 +11,7 @@
   flex: 1;
   min-height: 0;
   flex-direction: column;
-  font-size: 14px;
+  font-size: var(--fs-15);
 }
 .user-table-filters,
 .user-table-footer,
@@ -29,7 +29,7 @@
 .admin-users input[type="search"],
 .admin-users select {
   border: 1px solid var(--composer-line);
-  border-radius: 8px;
+  border-radius: var(--radius-10);
   background: var(--bg);
 }
 .admin-users button {
@@ -53,15 +53,23 @@
   opacity: 0.8;
 }
 .admin-users .user-table-filter {
-  border-style: dashed;
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
   max-width: min(250px, 100%);
-  overflow: hidden;
-  text-overflow: ellipsis;
   white-space: nowrap;
 }
 .admin-users .user-table-filter[data-active] {
-  border-style: solid;
   background: var(--bubble);
+}
+.user-table-filter span {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+.user-table-filter svg {
+  flex: none;
+  color: var(--muted);
 }
 .user-table-filter span,
 .user-table-quiet,
@@ -70,7 +78,7 @@
 }
 .user-table-filter span,
 .user-table-request {
-  font-size: 12px;
+  font-size: var(--fs-12);
 }
 .user-table-search {
   position: relative;
@@ -98,8 +106,9 @@
   flex: 1;
   min-height: 155px;
   overflow: auto;
-  border: 1px solid var(--line);
-  border-radius: 12px;
+  /* Ruang tambahan untuk Ubah akses di baris terakhir bisa memunculkan scrollbar; lebarnya dipesan
+     supaya kolom tidak menyesuaikan ulang. */
+  scrollbar-gutter: stable;
   scrollbar-color: var(--faint) var(--side);
   scrollbar-width: thin;
 }
@@ -112,7 +121,7 @@
   table-layout: fixed;
   border-collapse: separate;
   border-spacing: 0;
-  font-size: 14px;
+  font-size: var(--fs-15);
 }
 .user-table-scroll :is(th, td) {
   box-sizing: border-box;
@@ -127,20 +136,18 @@
   z-index: 2;
   height: 39px;
   padding-right: 16px;
-  background: var(--side);
-  color: var(--fg);
+  border-bottom-color: var(--composer-line);
+  color: var(--quiet);
 }
 .user-table-scroll [data-column="name"] {
   position: sticky;
   left: 0;
   z-index: 1;
-  border-right: 1px solid var(--line);
 }
 .user-table-scroll [data-column="action"] {
   position: sticky;
   right: 0;
   z-index: 1;
-  border-left: 1px solid var(--line);
   padding: 0 5px;
   text-align: center;
 }
@@ -177,10 +184,16 @@
   cursor: col-resize;
   touch-action: none;
 }
+/* Penanda lebar kolom hanya tampil saat judul kolom disentuh, supaya tidak jadi garis tegak. */
 .user-table-grip::after {
   content: "";
   height: 14px;
-  border-left: 1px solid var(--faint);
+  border-left: 1px solid transparent;
+}
+th:hover > .user-table-grip::after,
+.user-table-grip:focus-visible::after,
+.user-table-grip[data-resizing]::after {
+  border-left-color: var(--faint);
 }
 .user-table-grip:hover,
 .user-table-grip[data-resizing] {
@@ -218,24 +231,53 @@
 .user-table-person {
   font-weight: 600;
 }
-.user-table-self,
 .user-table-status:not(.active) {
   flex: none;
   padding: 2px 7px;
-  border-radius: 999px;
+  border-radius: var(--radius-round);
   background: var(--bubble);
 }
-.user-table-self {
+/* "kamu" dan akses dari ARCHIVE: teks kecil tanpa latar, setelah nama atau departemen. */
+.user-table-self,
+.user-table-archive {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  gap: 3px;
+  color: var(--quiet);
+  font-size: var(--fs-12);
+  font-weight: 450;
+}
+.user-table-archive {
+  margin-left: 2px;
+}
+.admin-users .user-table-archive svg {
+  color: inherit;
+}
+.user-table-archive-block {
+  margin: -6px 0 14px;
+  padding-top: 8px;
+  border-top: 1px solid var(--line);
+}
+.user-table-archive-block small {
+  display: block;
+  margin-bottom: 4px;
+  color: var(--quiet);
+  font-size: var(--fs-12);
+}
+.user-table-archive-block label {
+  display: flex;
+  gap: 5px;
+  align-items: center;
   color: var(--muted);
-  font-size: 11px;
-  font-weight: 550;
+  font-size: var(--fs-13);
 }
 .user-table-status {
   color: var(--muted);
   flex: none;
 }
 .user-table-status:not(.active) {
-  font-size: 12px;
+  font-size: var(--fs-12);
 }
 .user-table-status.pending {
   background: var(--mark);
@@ -244,24 +286,18 @@
 .admin-users .user-table-status-line button {
   flex: none;
   padding: 3px 6px;
-  font-size: 13px;
+  font-size: var(--fs-13);
 }
 .admin-users .user-table-more {
   display: inline-grid;
   place-items: center;
   padding: 4px 6px;
 }
-.admin-users .user-table-role {
-  width: 100%;
-  max-width: 80px;
-  padding: 3px 4px;
-  font-size: 13px;
-}
 .user-table-footer {
   justify-content: space-between;
   margin-top: 8px;
   color: var(--muted);
-  font-size: 12px;
+  font-size: var(--fs-12);
 }
 .user-table-footer small {
   flex-basis: 100%;
@@ -300,15 +336,12 @@
   box-shadow: var(--shadow);
   overflow-wrap: anywhere;
 }
-.user-table-popover,
-.user-table-confirm {
+.user-table-popover {
   border: 1px solid var(--line);
-  border-radius: 12px;
+  border-radius: var(--radius-10);
   background: var(--bg);
   color: var(--fg);
   box-shadow: var(--shadow);
-}
-.user-table-popover {
   position: fixed;
   inset: auto;
   width: 265px;
@@ -319,10 +352,9 @@
   padding: 11px;
   overflow: auto;
 }
-.user-table-popover h3,
-.user-table-confirm h3 {
+.user-table-popover h3 {
   margin: 0;
-  font-size: 15px;
+  font-size: var(--fs-15);
 }
 .user-table-overlay-name {
   margin: 2px 0 8px;
@@ -342,7 +374,7 @@
   gap: 5px;
   align-items: center;
   min-width: 0;
-  font-size: 13px;
+  font-size: var(--fs-13);
   overflow-wrap: anywhere;
 }
 .user-table-facets label {
@@ -350,7 +382,7 @@
 }
 .user-table-facets label:hover {
   background: var(--hover);
-  border-radius: 6px;
+  border-radius: var(--radius-6);
 }
 .user-table-facets small {
   margin-left: auto;
@@ -389,21 +421,10 @@
   width: 100%;
   display: block;
   text-align: left;
-  font-size: 13px;
+  font-size: var(--fs-13);
 }
 .user-table-menu .user-table-danger:not(:disabled) {
   color: var(--accent);
-}
-.user-table-confirm {
-  width: min(400px, calc(100% - 28px));
-  box-sizing: border-box;
-  padding: 17px;
-}
-.user-table-confirm::backdrop {
-  background: #0006;
-}
-.user-table-confirm p {
-  overflow-wrap: anywhere;
 }
 
 @media (max-width: 700px) {
@@ -420,7 +441,7 @@
   .user-table-filters button {
     height: 32px;
     padding-inline: 7px;
-    font-size: 13px;
+    font-size: var(--fs-13);
   }
   .user-table-scroll :is(th, td) {
     padding-inline: 8px;

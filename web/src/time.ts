@@ -20,7 +20,11 @@ export function groupLabel(unixSeconds: number, now = new Date()): string {
 export function shortDate(unixSeconds: number, now = new Date()): string {
   const label = groupLabel(unixSeconds, now);
   if (label === "Hari ini" || label === "Kemarin") return label;
-  const d = new Date(unixSeconds * 1000);
+  return dayMonth(new Date(unixSeconds * 1000), now);
+}
+
+/** "15 Des", ditambah tahun kalau beda tahun. */
+export function dayMonth(d: Date, now = new Date()): string {
   const base = `${d.getDate()} ${MONTHS[d.getMonth()]}`;
   return d.getFullYear() === now.getFullYear() ? base : `${base} ${d.getFullYear()}`;
 }

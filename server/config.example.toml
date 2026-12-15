@@ -21,9 +21,9 @@ session_max_days = 30
 # Aktifkan saat aplikasi diakses lewat HTTPS.
 secure_cookie = false
 # Pilihan departemen saat daftar dan saat admin menyetujui. Departemen IT membuka aplikasi
-# Laporan IT untuk user biasa (admin selalu bisa). Tambahkan "Counting app" untuk membuka
-# aplikasi Counting app per orang; departemen itu tidak membuka folder dokumen.
-departments = ["Umum", "Operasional", "Review", "IT"]
+# Laporan IT dan departemen PPIC membuka aplikasi Counting app untuk user biasa (admin selalu
+# bisa). "Counting app" bukan departemen lagi; kalau masih tertulis, server membacanya sebagai PPIC.
+departments = ["Umum", "Operasional", "Review", "Contoh", "IT", "PPIC"]
 # ID extension Edge Bakase yang boleh menampilkan Bakase di panel samping (32 huruf a-p,
 # lihat edge://extensions). Kosong: Bakase tidak bisa dipasang di iframe mana pun.
 # extension_ids = ["abcdefghijklmnopabcdefghijklmnop"]
@@ -99,8 +99,24 @@ departments = ["Umum", "Operasional", "Review", "IT"]
 # path = 'D:\Dokumen\Review'
 # visibility = { type = "departemen", departments = ["Review"] }
 
-# Akses Big Five berasal dari impor REPORTS_APP. Jangan tambahkan ke [auth].departments.
+# Akses Big Five adalah grant per orang dari impor REPORTS_APP, bukan departemen. Jangan
+# tambahkan ke [auth].departments.
 # [[sources]]
 # name = "Big Five"
 # path = 'D:\Dokumen\Big Five'
 # visibility = { type = "departemen", departments = ["Big Five"] }
+
+# Docs resmi Business Central dari `rag-hub-server docs-bc`. `rujukan = true`: tidak
+# ikut pencarian chat biasa dan eval, hanya dicari saat AI Agent memilih sumber ini. Catatan
+# CC BY di web dan prompt menganggap semua sumber rujukan adalah docs resmi Microsoft.
+# [[sources]]
+# name = "app-Docs"
+# path = 'D:\App\docs-bc\app-Docs'
+# visibility = { type = "umum" }
+# rujukan = true
+#
+# [[sources]]
+# name = "app-Docs-Dev"
+# path = 'D:\App\docs-bc\app-Docs-Dev'
+# visibility = { type = "umum" }
+# rujukan = true

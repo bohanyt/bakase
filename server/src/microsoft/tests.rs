@@ -301,7 +301,7 @@ async fn seed(db: &Db) {
                 ('akses@example.test','[\"Operasional\",\"Review\"]'),
                 ('kosong@example.test','[]'),
                 ('lokal-pending@example.test','[\"Review\"]');
-             INSERT INTO conversations VALUES ('riwayat-tes',51,'Tersimpan',0,0);"
+             INSERT INTO conversations (id, user_id, title, created_at, updated_at) VALUES ('riwayat-tes',51,'Tersimpan',0,0);"
         )?;
         Ok(())
     }).await.unwrap();
@@ -995,9 +995,10 @@ async fn assert_banned_sign_in_alias_blocks_big_five(alias: &'static str) {
         ..Profile::user(sign_in_email, 71)
     };
     let original = sign_in(&app, &mock, profile(LEGACY), false).await;
+    let user = me(&app, &original).await;
     assert_eq!(
-        me(&app, &original).await["departments"],
-        json!(["Big Five", "Review"])
+        (&user["departments"], &user["big_five"]),
+        (&json!(["Review"]), &json!(true))
     );
 
     db.call(move |c| {
@@ -1007,7 +1008,11 @@ async fn assert_banned_sign_in_alias_blocks_big_five(alias: &'static str) {
     .await
     .unwrap();
     let refreshed = sign_in(&app, &mock, profile(alias), false).await;
-    assert_eq!(me(&app, &refreshed).await["departments"], json!(["Review"]));
+    let user = me(&app, &refreshed).await;
+    assert_eq!(
+        (&user["departments"], &user["big_five"]),
+        (&json!(["Review"]), &json!(false))
+    );
 }
 
 #[tokio::test]
@@ -1027,9 +1032,10 @@ async fn a_reused_primary_email_revokes_the_old_oid_sessions() {
         ..Profile::user(upn, oid)
     };
     let original = sign_in(&app, &mock, profile(LEGACY, LEGACY, 71), false).await;
+    let user = me(&app, &original).await;
     assert_eq!(
-        me(&app, &original).await["departments"],
-        json!(["Big Five", "Review"])
+        (&user["departments"], &user["big_five"]),
+        (&json!(["Review"]), &json!(true))
     );
     let old = cookie(&original, auth::SESSION_COOKIE).unwrap();
     let refreshed = sign_in(
@@ -1039,9 +1045,10 @@ async fn a_reused_primary_email_revokes_the_old_oid_sessions() {
         false,
     )
     .await;
+    let user = me(&app, &refreshed).await;
     assert_eq!(
-        me(&app, &refreshed).await["departments"],
-        json!(["Big Five", "Review"])
+        (&user["departments"], &user["big_five"]),
+        (&json!(["Review"]), &json!(true))
     );
     let newer = cookie(&refreshed, auth::SESSION_COOKIE).unwrap();
     let conflicting = sign_in(&app, &mock, profile(LEGACY, LEGACY, 72), false).await;
@@ -1061,7 +1068,12 @@ async fn a_reused_primary_email_revokes_the_old_oid_sessions() {
         false,
     )
     .await;
-    assert_eq!(me(&app, &renamed).await["departments"], json!(["Review"]));
+    // Email utama berganti, jadi grant Big Five milik email lama tidak ikut.
+    let user = me(&app, &renamed).await;
+    assert_eq!(
+        (&user["departments"], &user["big_five"]),
+        (&json!(["Review"]), &json!(false))
+    );
 }
 
 #[tokio::test]

@@ -152,7 +152,7 @@ mod tests {
                  (2,'taken@example.test','Tes','hash','active','user',NULL,0);
                  INSERT INTO microsoft_identities VALUES ('tenant','oid',1);
                  INSERT INTO sessions (token_hash,user_id,created_at,expires_at) VALUES ('hash',1,0,100);
-                 INSERT INTO conversations VALUES ('history',1,'Judul',0,0);
+                 INSERT INTO conversations (id, user_id, title, created_at, updated_at) VALUES ('history',1,'Judul',0,0);
                  INSERT INTO imported_access VALUES ('old@example.test','[]'),('import@example.test','[]');"
             )?;
             let tx = db.transaction()?;

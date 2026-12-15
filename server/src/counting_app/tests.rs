@@ -109,10 +109,9 @@ fn legacy(workbook: &mut Workbook) {
 }
 
 fn product(workbook: &mut Workbook) {
-    let sheet = workbook.add_worksheet().set_name("Nama bebas 3").unwrap();
-    strings(
-        sheet,
-        0,
+    write_product(
+        workbook,
+        "Nama bebas 3",
         &[
             "ITEMID",
             "NAME",
@@ -124,6 +123,29 @@ fn product(workbook: &mut Workbook) {
             "EXTRA3",
         ],
     );
+}
+
+/// Unduhan Released Products report di portal laporan ERP: PRODUCTNAME menggantikan NAME.
+fn monitoring_product(workbook: &mut Workbook) {
+    write_product(
+        workbook,
+        "Products",
+        &[
+            "ITEMID",
+            "PRODUCTNAME",
+            "PRODUCTDESCR",
+            "NAMEALIAS",
+            "CUSTACCOUNT",
+            "CUSTSHORTNAME",
+            "FINDIM",
+            "ITEMGROUP",
+        ],
+    );
+}
+
+fn write_product(workbook: &mut Workbook, name: &str, headers: &[&str]) {
+    let sheet = workbook.add_worksheet().set_name(name).unwrap();
+    strings(sheet, 0, headers);
     for (index, (item, pn)) in [
         ("I-01", "PN-A"),
         ("I-02", "PN-A"),
@@ -233,6 +255,84 @@ fn usages(workbook: &mut Workbook) {
 
 fn receipts(workbook: &mut Workbook) {
     movement(workbook, "Nama bebas 6", "RECEIPTSTATUS");
+}
+
+/// Unduhan Inventory Transaction report di portal laporan ERP dengan Direction All: transaksi Issue
+/// sama dengan `usages`, ditambah Receipt yang harus dilewati.
+fn monitoring_transactions(workbook: &mut Workbook) {
+    write_transactions(
+        workbook,
+        &[
+            ("S-A", "B-USE", -2, "Issue", "Sold"),
+            ("s-a", "b-use", -3, " issue ", "Deducted"),
+            ("S-B", "B-USE", -20, "Issue", "Sold"),
+            ("S-A", "B-LAST", -6, "Issue", "Sold"),
+            ("S-A", "B-LAST", 50, "Receipt", "Purchased"),
+            ("S-A", "B-START", 40, "Receipt", "Received"),
+        ],
+    );
+}
+
+/// Unduhan yang keliru memakai Direction Receipt.
+fn monitoring_receipts(workbook: &mut Workbook) {
+    write_transactions(workbook, &[("S-A", "B-LAST", 50, "Receipt", "Purchased")]);
+}
+
+fn write_transactions(workbook: &mut Workbook, rows: &[(&str, &str, i32, &str, &str)]) {
+    let sheet = workbook.add_worksheet().set_name("Data").unwrap();
+    strings(
+        sheet,
+        0,
+        &[
+            "Site",
+            "Warehouse",
+            "Location",
+            "ItemID",
+            "ProductName",
+            "BatchNumber",
+            "Qty",
+            "Direction",
+            "Status",
+        ],
+    );
+    for (index, &(site, batch, qty, direction, status)) in rows.iter().enumerate() {
+        let row = index as u32 + 1;
+        strings(sheet, row, &[site, "W-1", "L-01", "I-01", "Uji", batch]);
+        sheet.write_number(row, 6, qty).unwrap();
+        sheet.write_row(row, 7, [direction, status]).unwrap();
+    }
+}
+
+/// Unduhan Stock Onhand report di portal laporan ERP: stok hari ini, bukan ENDQTY per tanggal counting,
+/// jadi tidak dikenali sebagai tabel apa pun.
+fn monitoring_on_hand(workbook: &mut Workbook) {
+    let sheet = workbook.add_worksheet().set_name("Data").unwrap();
+    strings(
+        sheet,
+        0,
+        &[
+            "Site",
+            "Warehouse",
+            "ItemGroup",
+            "ItemID",
+            "ProductName",
+            "NameAlias",
+            "CustAccount",
+            "CustAlias",
+            "BatchNumber",
+            "PhysicalInvent",
+            "AvailPhysical",
+        ],
+    );
+    strings(
+        sheet,
+        1,
+        &[
+            "S-A", "W-1", "INV-FING", "I-01", "Uji", "PN-A", "123", "Cust-A", "B-START",
+        ],
+    );
+    sheet.write_number(1, 9, 2).unwrap();
+    sheet.write_number(1, 10, 2).unwrap();
 }
 
 fn input_file(tables: &[Fixture]) -> Arc<InputFile> {
@@ -548,6 +648,75 @@ fn honors_period_and_edited_site_mapping_and_caps_endqty() {
 }
 
 #[test]
+fn reads_app_monitoring_product_and_transaction_downloads() {
+    let monitoring = input::read(&[input_file(&[
+        counting,
+        legacy,
+        monitoring_product,
+        on_hand,
+        monitoring_transactions,
+    ])])
+    .unwrap();
+    let preview = serde_json::to_value(monitoring.preview()).unwrap();
+    let roles: Vec<_> = preview["tables"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|table| table["role"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        roles,
+        ["counting", "legacy", "product", "on_hand", "next_usages"]
+    );
+    assert_eq!(preview["missing"], json!([]));
+
+    let standard =
+        input::read(&[input_file(&[counting, legacy, product, on_hand, usages])]).unwrap();
+    let only_usage = json!({
+        "exact_batch": false, "endqty": false, "next_usage": true, "remainder_last": false,
+    });
+    for steps in [json!({}), only_usage.clone()] {
+        let ours = run(&monitoring, settings(steps.clone()));
+        let theirs = run(&standard, settings(steps));
+        assert_eq!(ours["status"], "complete");
+        assert_eq!(values(&ours), values(&theirs));
+        assert_eq!(ours["summary"], theirs["summary"]);
+        assert_eq!(ours["errors"], theirs["errors"]);
+    }
+    // Receipt B-LAST 50 dan B-START 40 tidak ikut: Next Usage tetap B-USE 5 dan B-LAST 6.
+    assert_eq!(
+        values(&run(&monitoring, settings(only_usage)))[..4],
+        [0.0, 0.0, 5.0, 6.0]
+    );
+
+    let receipts_only = input::read(&[
+        input_file(&[
+            counting,
+            legacy,
+            monitoring_product,
+            on_hand,
+            monitoring_receipts,
+        ]),
+        Arc::new(InputFile {
+            name: "Onhand.xlsx".into(),
+            bytes: workbook(&[monitoring_on_hand]),
+        }),
+    ])
+    .unwrap();
+    let preview = serde_json::to_value(receipts_only.preview()).unwrap();
+    assert_eq!(preview["unrecognized_files"], json!(["Onhand.xlsx"]));
+    assert_eq!(
+        run(&receipts_only, settings(json!({}))),
+        json!({
+            "status": "row_errors", "errors": [{
+                "file": "Sintetis.xlsx", "sheet": "Data", "row": 1,
+                "message": "NEXT_USAGES tidak berisi baris Issue. Unduh lagi Inventory Transaction report dengan Direction Issue atau All.",
+            }],
+        })
+    );
+}
+
+#[test]
 fn last_prod_cannot_supply_usage_and_next_usages_is_optional() {
     let inputs =
         input::read(&[input_file(&[counting, legacy, product, on_hand, receipts])]).unwrap();
@@ -756,7 +925,7 @@ async fn set_departments(app: &Router, admin: &str, id: i64, departments: Value)
 }
 
 #[tokio::test]
-async fn counting_department_opens_the_app_for_one_user_and_revoking_closes_it() {
+async fn ppic_department_opens_the_app_for_one_user_and_revoking_closes_it() {
     const EMAIL: &str = "staf-uji@example.com";
     let mut state = crate::tests::app_state();
     Arc::get_mut(&mut state)
@@ -775,7 +944,7 @@ async fn counting_department_opens_the_app_for_one_user_and_revoking_closes_it()
         StatusCode::FORBIDDEN
     );
 
-    set_departments(&app, &admin, id, json!(["Review", "counting app"])).await;
+    set_departments(&app, &admin, id, json!(["Review", "ppic"])).await;
     // Perubahan akses mengeluarkan user. Setelah masuk lagi, aplikasinya terbuka.
     assert_eq!(
         call(&app, Some(&user), "POST", "/sessions", Value::Null)
@@ -875,6 +1044,7 @@ async fn session_checks_owner_and_expires_without_another_request() {
         email: String::new(),
         name: String::new(),
         departments: Vec::new(),
+        big_five: false,
         role: crate::acl::Role::Admin,
     });
     create(user, Extension(store.clone())).await.unwrap();

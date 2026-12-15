@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, type FormEvent, type KeyboardEvent } from 
 import { ArrowUpIcon, SignInIcon } from "@phosphor-icons/react";
 import { Streamdown, type ControlsConfig } from "streamdown";
 import { ERROR_MODE, errorMessage, readSse, realStatus } from "./api";
+import { AnswerTd, AnswerTh } from "./answerCells";
 import { BlockedImage } from "./BlockedImage";
 import { Mascot } from "./Mascot";
 import { saveFollowUp } from "./guestFollowUp";
@@ -10,7 +11,7 @@ const MAX_CHARS = 1000;
 const EXAMPLES = ["Apa isi ringkasan rapat yang baik?", "Cara membuat tabel anggaran sederhana", "Bantu rapikan kalimat email ke pelanggan"];
 
 type Phase = "ask" | "answering" | "done";
-const ANSWER_COMPONENTS = { img: BlockedImage };
+const ANSWER_COMPONENTS = { img: BlockedImage, td: AnswerTd, th: AnswerTh };
 const ANSWER_CONTROLS: ControlsConfig = { table: { copy: true, download: false, fullscreen: false }, code: { copy: true, download: false }, mermaid: false };
 
 /** Satu pertanyaan tanpa login. Lanjutannya disimpan dan dipakai setelah masuk. */

@@ -8,10 +8,6 @@
   background: var(--side);
 }
 
-.page.laporan-it {
-  max-width: 860px;
-}
-
 .laporan-kembali,
 .laporan-tautan {
   padding: 0;
@@ -19,7 +15,7 @@
   background: transparent;
   color: var(--fg);
   cursor: pointer;
-  font-size: 0.87rem;
+  font-size: var(--fs-13);
 }
 
 .laporan-kembali {
@@ -37,73 +33,82 @@
   text-underline-offset: 3px;
 }
 
-.laporan-layar,
-.laporan-sambungan {
-  border: 1px solid var(--line);
-  border-radius: 14px;
-  background: var(--bg);
-  overflow: hidden;
-}
-
-.laporan-kepala,
-.laporan-isi,
-.laporan-daftar,
-.laporan-bawah {
-  padding: 14px 16px;
-}
-
+/* Kerangka halaman biasa (880 px, judul 24 px) tanpa kartu pembungkus; isi berupa daftar bergaris. */
 .laporan-kepala {
-  border-bottom: 1px solid var(--line);
+  margin-bottom: 14px;
 }
 
 .laporan-it .laporan-kepala h2 {
-  margin: 0 0 4px;
-  font-size: 1.2rem;
+  margin: 8px 0 2px;
+  font-size: var(--fs-24);
+  font-weight: 600;
+  line-height: 1.3;
   overflow-wrap: anywhere;
 }
 
-/* Judul halaman dengan status GLPI di kanan; pindah ke bawah judul kalau panel sempit. */
+/* Judul halaman dengan status GLPI atau unduhan di kanan; pindah ke bawah judul kalau panel sempit. */
 .laporan-judul {
   display: flex;
   flex-wrap: wrap;
   align-items: baseline;
   justify-content: space-between;
-  gap: 4px 12px;
+  gap: 0 16px;
 }
 
-.laporan-it .laporan-judul h2 {
-  margin: 0;
+/* Di panel extension judulnya sudah ada di kepala panel; tetap ada untuk pembaca layar. */
+.laporan-di-panel .laporan-judul h2 {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
 }
 
 .laporan-status-glpi strong {
   color: var(--fg);
 }
 
-.laporan-isi > .laporan-glpi:first-child {
-  margin-top: 0;
-  margin-bottom: 12px;
+.laporan-status-glpi.laporan-status-galat {
+  color: var(--chart);
+}
+
+.laporan-isi {
+  margin: 0 0 16px;
 }
 
 .laporan-it h3 {
   margin: 0 0 8px;
-  font-size: 0.93rem;
+  font-size: var(--fs-15);
 }
 
 .laporan-meta {
   margin: 0;
   color: var(--muted);
-  font-size: 0.87rem;
+  font-size: var(--fs-13);
   line-height: 1.5;
   overflow-wrap: anywhere;
+}
+
+/* Catatan panjang di balik tautan Rincian; area sentuhnya ditinggikan tanpa menggeser baris. */
+.laporan-meta > .laporan-tautan {
+  padding-block: 8px;
+  margin-block: -8px;
+  font-size: inherit;
+}
+
+.laporan-rincian {
+  margin: 2px 0 4px;
+  padding-left: 18px;
 }
 
 .laporan-tombol {
   padding: 6px 11px;
   border: 1px solid var(--line);
-  border-radius: 8px;
+  border-radius: var(--radius-10);
   color: var(--fg);
   background: var(--bg);
-  font-size: 0.87rem;
+  font-size: var(--fs-13);
   white-space: nowrap;
   cursor: pointer;
 }
@@ -136,10 +141,10 @@
   padding: 16px;
   width: 100%;
   border: 1px dashed var(--composer-line);
-  border-radius: 12px;
+  border-radius: var(--radius-14);
   color: var(--muted);
   background: var(--bg);
-  font-size: 0.87rem;
+  font-size: var(--fs-13);
   overflow-wrap: anywhere;
   cursor: pointer;
 }
@@ -152,15 +157,22 @@
 
 .laporan-drop strong {
   color: var(--fg);
-  font-size: 0.93rem;
+  font-size: var(--fs-15);
+}
+
+.laporan-chips {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 6px;
 }
 
 .laporan-chip {
   margin-top: 4px;
   padding: 2px 8px;
   border: 1px solid var(--line);
-  border-radius: 999px;
-  font-size: 0.8rem;
+  border-radius: var(--radius-round);
+  font-size: var(--fs-12);
 }
 
 .laporan-baris {
@@ -178,37 +190,89 @@
   flex: 1;
   padding: 6px 8px;
   border: 1px solid var(--composer-line);
-  border-radius: 8px;
+  border-radius: var(--radius-10);
   background: var(--bg);
   color: var(--fg);
   font: inherit;
-  font-size: 0.87rem;
+  font-size: var(--fs-13);
 }
 
-.laporan-glpi,
-.laporan-sambungan > .laporan-tautan {
-  margin-top: 12px;
+.laporan-mulai {
+  display: grid;
+  gap: 4px;
+  margin-top: 10px;
+  font-size: var(--fs-13);
 }
 
-.laporan-sambungan {
-  padding: 12px;
+.laporan-mulai input {
+  width: fit-content;
+  padding: 5px 8px;
+  border: 1px solid var(--composer-line);
+  border-radius: var(--radius-10);
+  background: var(--bg);
+  color: var(--fg);
+  font: inherit;
 }
 
-.laporan-glpi > p + section {
-  margin-top: 8px;
+/* Dialog token GLPI. */
+.laporan-dialog {
+  box-sizing: border-box;
+  width: min(400px, calc(100% - 28px));
+  padding: 18px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-14);
+  background: var(--bg);
+  color: var(--fg);
+  box-shadow: var(--shadow);
+}
+
+.laporan-dialog {
+  width: min(520px, calc(100% - 28px));
+  max-height: calc(100dvh - 32px);
+  overflow: auto;
+}
+
+.laporan-dialog::backdrop {
+  background: #0006;
+}
+
+.laporan-dialog h3 {
+  margin: 0 0 4px;
+  padding-right: 36px;
+  font-size: var(--fs-17);
+  font-weight: 600;
+}
+
+.laporan-dialog-tutup {
+  position: absolute;
+  top: 10px;
+  right: 10px;
 }
 
 .laporan-sambungan .laporan-baris {
-  margin-top: 8px;
+  margin-top: 12px;
+}
+
+.laporan-sambungan > .laporan-tautan {
+  margin-top: 10px;
 }
 
 .laporan-tutorial {
   padding: 9px 12px;
   margin-top: 12px;
   border: 1px solid var(--line);
-  border-radius: 10px;
-  font-size: 0.87rem;
+  border-radius: var(--radius-10);
+  font-size: var(--fs-13);
   line-height: 1.5;
+}
+
+/* Di dialog GLPI tutorialnya lipatan biasa, tanpa bingkai kedua. */
+.laporan-tutorial.laporan-tutorial-glpi {
+  padding: 12px 0 0;
+  margin-top: 14px;
+  border: 0;
+  border-top: 1px solid var(--line);
+  border-radius: 0;
 }
 
 .laporan-tutorial summary {
@@ -231,7 +295,7 @@
   margin: 6px 0;
   padding: 5px 9px;
   border: 1px solid var(--line);
-  border-radius: 8px;
+  border-radius: var(--radius-10);
   background: var(--side);
 }
 
@@ -246,17 +310,40 @@
 .laporan-contoh strong {
   padding: 0 4px;
   border: 1px solid var(--fg);
-  border-radius: 4px;
+  border-radius: var(--radius-6);
 }
 
 .laporan-contoh-simpan {
   padding: 1px 8px;
   border: 1px solid var(--composer-line);
-  border-radius: 5px;
+  border-radius: var(--radius-6);
 }
 
+/* Daftar pekerjaan: judul kelompok bergaris, lalu baris bergaris yang seluruhnya bisa diklik. */
 .laporan-daftar {
-  padding-top: 0;
+  margin-top: 22px;
+}
+
+.laporan-sub {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 0 12px;
+  padding-bottom: 6px;
+  border-bottom: 1px solid var(--line);
+  color: var(--quiet);
+  font-size: var(--fs-13);
+}
+
+.laporan-it .laporan-sub h3 {
+  margin: 0;
+  font-size: inherit;
+  font-weight: 600;
+}
+
+.laporan-daftar > .laporan-meta {
+  margin-top: 10px;
 }
 
 .laporan-jobs,
@@ -267,179 +354,293 @@
 }
 
 .laporan-jobs > li {
+  position: relative;
   display: grid;
-  grid-template-columns: minmax(0, 1.4fr) minmax(0, 1fr) auto;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 270px) 36px;
   align-items: center;
-  gap: 8px 14px;
-  padding: 9px 0;
-  border-top: 1px solid var(--line);
+  gap: 2px 16px;
+  padding: 7px 0 7px 8px;
+  border-bottom: 1px solid var(--line);
+}
+
+.laporan-jobs > li:hover {
+  background: var(--hover);
+}
+
+.laporan-job-buka {
+  display: grid;
+  min-width: 0;
+  padding: 2px 0;
+  text-align: left;
   overflow-wrap: anywhere;
 }
 
-.laporan-jobs progress {
+.laporan-job-buka strong {
+  font-weight: 600;
+  line-height: 1.35;
+}
+
+.laporan-job-buka .laporan-meta {
+  font-size: var(--fs-12);
+}
+
+/* Area tombol diperluas ke seluruh baris; ikon hapus di atasnya tetap bisa diklik sendiri. */
+.laporan-job-buka::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+}
+
+.laporan-job-buka:focus-visible {
+  outline: none;
+}
+
+.laporan-job-buka:focus-visible::after {
+  outline: 2px solid var(--fg);
+  outline-offset: -2px;
+}
+
+.laporan-job-status {
+  color: var(--muted);
+  font-size: var(--fs-13);
+  line-height: 1.45;
+  overflow-wrap: anywhere;
+}
+
+.laporan-job-hapus {
+  position: relative;
+  z-index: 1;
+}
+
+.laporan-job-panah {
+  justify-self: center;
+  color: var(--faint);
+}
+
+/* Titik kuning hanya untuk pekerjaan yang menunggu kamu. */
+.laporan-titik {
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  margin-right: 7px;
+  border-radius: 50%;
+  background: var(--warn);
+  vertical-align: 2px;
+}
+
+/* Batang kemajuan tipis, sama di daftar dan di kepala tinjau. */
+.laporan-it progress {
   appearance: none;
   display: block;
-  width: min(100%, 160px);
-  height: 4px;
-  margin-top: 4px;
+  width: min(100%, 170px);
+  height: 3px;
+  margin-top: 5px;
   border: 0;
-  border-radius: 2px;
-  background: var(--bubble);
+  border-radius: var(--radius-round);
+  background: var(--line);
   color: var(--muted);
   overflow: hidden;
 }
 
-.laporan-jobs progress::-webkit-progress-bar { background: var(--bubble); }
-.laporan-jobs progress::-webkit-progress-value { background: var(--muted); }
-.laporan-jobs progress::-moz-progress-bar { background: var(--muted); }
+.laporan-it progress::-webkit-progress-bar { background: var(--line); }
+.laporan-it progress::-webkit-progress-value { background: var(--muted); }
+.laporan-it progress::-moz-progress-bar { background: var(--muted); }
 
 .laporan-ragu { color: var(--warn); font-weight: 600; }
 .laporan-gagal { color: var(--chart); font-weight: 600; }
 
 .laporan-nama {
   display: grid;
-  gap: 6px;
   margin: 0 0 10px;
   padding: 0;
   border: 0;
 }
 
 .laporan-nama legend {
-  margin-bottom: 8px;
+  margin-bottom: 4px;
+  padding: 0;
   font-weight: 600;
 }
 
 .laporan-nama label {
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 8px;
+  min-height: 36px;
   overflow-wrap: anywhere;
 }
 
-.laporan-nama input,
-.laporan-kartu-aksi input {
+.laporan-nama input {
   accent-color: var(--send-bg);
 }
 
 .laporan-it .laporan-tab {
-  gap: 16px;
-  padding: 0 16px;
-  border-bottom: 1px solid var(--line);
+  margin: 4px 0 0;
 }
 
-.laporan-tab.search-tabs button {
-  padding: 7px 0;
-  border-bottom: 2px solid transparent;
-  border-radius: 0;
-}
-
-.laporan-tab.search-tabs button[aria-pressed="true"] {
-  color: var(--fg);
-  font-weight: 600;
-  border-bottom-color: var(--fg);
-}
-
-.laporan-kartu-list {
-  display: grid;
-  gap: 8px;
-}
-
+/* Tiket dan kartu rapat: baris bergaris, bukan kartu berbingkai. */
 .laporan-kartu {
   display: flex;
   align-items: flex-start;
-  gap: 10px;
-  padding: 10px 12px;
-  border: 1px solid var(--line);
-  border-radius: 10px;
+  gap: 12px;
+  padding: 10px 8px;
+  border-bottom: 1px solid var(--line);
+}
+
+/* Garis atas baris aksi sudah memisahkan baris terakhir. */
+.laporan-kartu:last-child {
+  border-bottom: 0;
 }
 
 .laporan-kartu img {
-  width: 88px;
-  height: 64px;
-  border-radius: 6px;
+  flex: none;
+  width: 60px;
+  height: 45px;
+  margin-top: 2px;
+  border-radius: var(--radius-6);
   background: var(--bubble);
-  object-fit: contain;
+  object-fit: cover;
 }
 
 .laporan-kartu-teks {
   display: grid;
   flex: 1;
   min-width: 0;
-  gap: 3px;
+  gap: 1px;
   overflow-wrap: anywhere;
+}
+
+.laporan-kartu-teks > .laporan-meta {
+  font-size: var(--fs-12);
+}
+
+.laporan-kartu-teks strong {
+  font-weight: 600;
+  line-height: 1.35;
+}
+
+.laporan-kartu-isi {
+  color: var(--muted);
+  font-size: var(--fs-13);
+}
+
+.laporan-kartu-teks > .laporan-ragu {
+  font-size: var(--fs-12);
+}
+
+.laporan-kartu-teks > .laporan-ragu::before {
+  content: "";
+  display: inline-block;
+  width: 6px;
+  height: 6px;
+  margin-right: 7px;
+  border-radius: 50%;
+  background: var(--warn);
+  vertical-align: 2px;
 }
 
 .laporan-kartu-aksi {
   display: grid;
+  flex: none;
+  justify-items: end;
   gap: 6px;
-  font-size: 0.87rem;
+  font-size: var(--fs-13);
 }
 
-.laporan-kartu-aksi label {
+/* Buang: tombol tekan kecil. Ditekan = tidak ikut dikirim atau disimpan. */
+.laporan-buang {
+  min-height: 28px;
+  padding: 0 10px;
+  border: 1px solid var(--composer-line);
+  border-radius: var(--radius-6);
+  background: var(--bg);
+  color: var(--muted);
+  font-size: var(--fs-13);
   white-space: nowrap;
 }
 
-.laporan-bawah,
-.laporan-aksi {
-  display: flex;
-  align-items: center;
-  gap: 8px;
+.laporan-buang:not(:disabled):hover {
+  background: var(--hover);
+  color: var(--fg);
 }
 
-.laporan-bawah {
-  justify-content: space-between;
-  flex-wrap: wrap;
-  border-top: 1px solid var(--line);
+.laporan-buang[aria-pressed="true"] {
+  border-color: var(--hover);
+  background: var(--hover);
+  color: var(--fg);
 }
 
-.laporan-bawah .laporan-meta + button {
-  margin-top: 4px;
+/* Menit rekaman di kolom kiri kartu rapat; tombolnya memutar dari menit itu. */
+.laporan-menit {
+  flex: none;
+  width: 7.2rem;
 }
 
-.laporan-bawah .laporan-aksi {
-  margin-left: auto;
-}
-
-.laporan-chips {
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: center;
-  gap: 6px;
-}
-
-.laporan-inti {
-  border-bottom: 1px solid var(--line);
-}
-
-.laporan-inti ul {
-  margin: 0;
-  padding-left: 20px;
-  font-size: 0.93rem;
-  line-height: 1.55;
-}
-
-.laporan-audio {
-  display: block;
-  width: 100%;
-  height: 34px;
-  margin-bottom: 10px;
+.laporan-menit > .laporan-meta {
+  display: inline-block;
+  padding-top: 2px;
+  font-size: var(--fs-12);
+  font-variant-numeric: tabular-nums;
 }
 
 .laporan-putar {
   display: inline-flex;
   align-items: center;
-  gap: 4px;
-  padding: 1px 7px;
-  border: 1px solid var(--line);
-  border-radius: 999px;
-  background: var(--bg);
-  color: var(--fg);
-  font-size: 0.8rem;
-  cursor: pointer;
+  gap: 5px;
+  min-height: 28px;
+  padding: 0 8px;
+  margin: -3px 0 0 -8px;
+  border-radius: var(--radius-6);
+  color: var(--muted);
+  font-size: var(--fs-12);
+  font-variant-numeric: tabular-nums;
+  white-space: nowrap;
 }
 
 .laporan-putar:hover {
   background: var(--hover);
+  color: var(--fg);
+}
+
+@media (pointer: coarse) {
+  .laporan-buang,
+  .laporan-putar {
+    min-height: 36px;
+  }
+
+  .laporan-job-hapus,
+  .laporan-dialog-tutup,
+  .laporan-pemutar .icon-btn {
+    width: 36px;
+    height: 36px;
+  }
+
+  .laporan-unggah .laporan-tombol,
+  .laporan-unggah .laporan-baris input,
+  .laporan-bawah .laporan-tombol,
+  .laporan-sambungan .laporan-tombol,
+  .laporan-bawah .laporan-tautan,
+  .laporan-sambungan .laporan-tautan {
+    min-height: 36px;
+  }
+}
+
+.laporan-inti {
+  margin: 0 0 4px;
+  padding: 10px 14px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-10);
+}
+
+.laporan-it .laporan-inti h3 {
+  margin: 0 0 2px;
+}
+
+.laporan-inti ul {
+  margin: 0;
+  padding-left: 20px;
+  font-size: var(--fs-15);
+  line-height: 1.55;
 }
 
 .laporan-catatan {
@@ -450,61 +651,71 @@
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 6px 14px;
-  font-size: 0.87rem;
+  gap: 4px 14px;
 }
 
-@container (max-width: 490px) {
-  .laporan-jobs > li {
-    grid-template-columns: minmax(0, 1fr) auto;
-  }
-
-  .laporan-jobs > li > .laporan-meta {
-    grid-column: 1;
-    grid-row: 2;
-  }
-
-  .laporan-jobs > li > .laporan-aksi {
-    grid-column: 2;
-    grid-row: 1 / 3;
-    flex-wrap: wrap;
-    justify-content: flex-end;
-  }
-
-  .laporan-kartu {
-    flex-wrap: wrap;
-  }
-
-  .laporan-kartu-aksi {
-    flex-basis: 100%;
-    justify-items: end;
-  }
+.laporan-bawah,
+.laporan-aksi {
+  display: flex;
+  align-items: center;
+  gap: 8px;
 }
 
-.laporan-mulai {
-  display: grid;
-  gap: 4px;
-  margin-top: 10px;
-  font-size: 0.87rem;
-}
-
-.laporan-mulai input {
-  width: fit-content;
-  padding: 5px 8px;
-  border: 1px solid var(--composer-line);
-  border-radius: 8px;
+/* Baris aksi menempel di bawah layar supaya tombol kirim tetap terlihat walau tiketnya banyak. */
+.laporan-bawah {
+  position: sticky;
+  bottom: 0;
+  z-index: 1;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+  margin-top: 8px;
+  padding: 12px 0 14px;
+  border-top: 1px solid var(--line);
   background: var(--bg);
-  color: var(--fg);
-  font: inherit;
 }
 
+/* Fokus keyboard berhenti di atas baris aksi yang menempel, tidak di baliknya. */
+.page-pane:has(.laporan-bawah) {
+  scroll-padding-bottom: 96px;
+}
+
+.laporan-bawah .laporan-meta + .laporan-tautan {
+  margin-top: 4px;
+}
+
+.laporan-bawah .laporan-aksi {
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  margin-left: auto;
+}
+
+/* Pemutar rekaman ringkas, satu baris di atas tombol simpan. */
+.laporan-pemutar {
+  display: flex;
+  flex-basis: 100%;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.laporan-pemutar input[type="range"] {
+  flex: 1;
+  min-width: 60px;
+  margin: 0 4px;
+  accent-color: var(--fg);
+}
+
+.laporan-pemutar-waktu {
+  white-space: nowrap;
+  font-variant-numeric: tabular-nums;
+}
+
+/* Tarik WhatsApp Web (panel): bagian biasa dengan satu daftar bergaris. */
 .laporan-wa {
   display: grid;
   gap: 10px;
-  padding: 12px;
-  margin-bottom: 12px;
-  border: 1px solid var(--line);
-  border-radius: 12px;
+  margin: 0 0 20px;
 }
 
 .laporan-wa-kepala {
@@ -514,71 +725,105 @@
   gap: 4px 8px;
 }
 
+/* Rentang tanggal satu baris, pilihan cepat di baris bawahnya. */
 .laporan-wa-rentang {
   display: flex;
   flex-wrap: wrap;
   align-items: center;
-  gap: 6px;
+  gap: 8px;
+}
+
+.laporan-wa-rentang > .laporan-meta {
+  flex: none;
 }
 
 .laporan-wa-rentang input {
+  flex: 1 1 8rem;
+  min-width: 0;
+  max-width: 12rem;
   padding: 5px 8px;
   border: 1px solid var(--composer-line);
-  border-radius: 8px;
+  border-radius: var(--radius-10);
   background: var(--bg);
   color: var(--fg);
   font: inherit;
+}
+
+.laporan-wa-cepat {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+  margin-top: -4px;
 }
 
 .laporan-wa-chip {
   padding: 4px 10px;
   border: 1px solid var(--composer-line);
-  border-radius: 999px;
+  border-radius: var(--radius-round);
   background: var(--bg);
   color: var(--fg);
   font: inherit;
-  font-size: 0.82rem;
+  font-size: var(--fs-12);
   cursor: pointer;
 }
 
+/* Abu, bukan hitam; garis abu sedang supaya tetap terlihat di mode gelap. */
 .laporan-wa-chip[aria-pressed="true"] {
-  border-color: var(--fg);
-  background: var(--fg);
-  color: var(--bg);
+  border-color: var(--faint);
+  background: var(--hover);
+  color: var(--fg);
   font-weight: 600;
 }
 
 .laporan-wa-daftar {
   display: grid;
-  border: 1px solid var(--line);
-  border-radius: 8px;
-  overflow: hidden;
+  border-bottom: 1px solid var(--line);
 }
 
+/* Judul kelompok seperti judul daftar pekerjaan; garis atas baris pertama jadi garis dasarnya. */
 .laporan-wa-kelompok {
-  margin: 0;
-  padding: 6px 10px;
-  border-top: 1px solid var(--line);
-  background: var(--surface, rgba(127, 127, 127, 0.08));
-  color: var(--muted);
-  font-size: 0.8rem;
+  margin: 14px 0 0;
+  padding-bottom: 6px;
+  color: var(--quiet);
+  font-size: var(--fs-13);
+  font-weight: 600;
 }
 
 .laporan-wa-kelompok:first-child {
-  border-top: 0;
+  margin-top: 0;
 }
 
+/* Nama chat utuh di baris pertama, pesan terakhir dan "belum dibaca" di baris kedua. */
 .laporan-wa-chat {
   display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 7px 10px;
+  align-items: flex-start;
+  gap: 10px;
+  padding: 7px 0;
   border-top: 1px solid var(--line);
-  font-size: 0.88rem;
   cursor: pointer;
 }
 
-.laporan-wa-nama {
+.laporan-wa-chat input {
+  flex: none;
+  margin: 4px 0 0;
+  accent-color: var(--send-bg);
+}
+
+.laporan-wa-teks {
+  display: grid;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.laporan-wa-teks .laporan-wa-nama {
+  line-height: 1.35;
+}
+
+.laporan-wa-teks > .laporan-meta {
+  font-size: var(--fs-12);
+}
+
+.laporan-wa-hasil .laporan-wa-nama {
   flex: 1;
   min-width: 0;
   overflow: hidden;
@@ -603,7 +848,7 @@
   display: flex;
   align-items: center;
   gap: 10px;
-  font-size: 0.88rem;
+  font-size: var(--fs-13);
 }
 
 .laporan-wa-hasil {
@@ -617,5 +862,58 @@
 .laporan-wa-hasil li {
   display: flex;
   gap: 8px;
-  font-size: 0.86rem;
+  font-size: var(--fs-13);
+}
+
+/* Tab bagian (lebar panel, ada WhatsApp Web): hanya bagian yang dipilih yang tampil. */
+.laporan-bagian[data-bagian="wa"] > :not([data-isi="wa"]),
+.laporan-bagian[data-bagian="unggah"] > :not([data-isi="unggah"]),
+.laporan-bagian[data-bagian="pekerjaan"] > :not([data-isi="pekerjaan"]) {
+  display: none;
+}
+
+/* Nama tab sudah menyebut bagiannya. */
+.laporan-bagian[data-bagian] .laporan-wa-kepala {
+  display: none;
+}
+
+.laporan-bagian[data-bagian] .laporan-daftar {
+  margin-top: 0;
+}
+
+@container (max-width: 490px) {
+  .laporan-jobs > li {
+    grid-template-columns: minmax(0, 1fr) 36px;
+  }
+
+  .laporan-job-status {
+    grid-column: 1;
+    grid-row: 2;
+    padding-bottom: 2px;
+  }
+
+  .laporan-job-hapus,
+  .laporan-job-panah {
+    grid-column: 2;
+    grid-row: 1 / 3;
+  }
+
+  /* Kartu rapat: menit dan Buang di baris atas, isi kartu di bawahnya. */
+  .laporan-kartu-rapat {
+    flex-wrap: wrap;
+    row-gap: 4px;
+  }
+
+  .laporan-kartu-rapat .laporan-menit {
+    width: auto;
+  }
+
+  .laporan-kartu-rapat .laporan-kartu-aksi {
+    margin-left: auto;
+  }
+
+  .laporan-kartu-rapat .laporan-kartu-teks {
+    order: 1;
+    flex-basis: 100%;
+  }
 }

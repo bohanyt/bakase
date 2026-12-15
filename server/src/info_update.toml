@@ -1,0 +1,62 @@
+# Catatan Info Update untuk Aplikasi, Chat, dan File Saya. Entri Sumber Data dibuat
+# otomatis oleh ingest, jadi tidak ditulis di sini.
+#
+# Setiap PR yang mengubah sesuatu yang terlihat user menambah satu entri: singkat, dalam bahasa
+# user, tanpa nama teknis. `key` unik dan tidak diubah setelah dirilis, karena server mencatat
+# kapan setiap key pertama kali tampil untuk menghitung "baru".
+#
+# - tanggal: YYYY-MM-DD (WIB). Entri tampil 30 hari sejak tanggal ini.
+# - grup: "aplikasi", "chat", "file-saya", atau "admin". Grup "admin" hanya tampil untuk admin.
+#
+# Batasan (opsional, boleh digabung; semua yang ditulis harus terpenuhi). Entri untuk fitur yang
+# hanya untuk peran, departemen, atau aplikasi tertentu WAJIB memakai batasan yang sama, supaya
+# user lain tidak melihatnya:
+# - aplikasi: id aplikasi di `apps.rs`. Hanya untuk yang boleh memakai aplikasi itu. Wajib untuk
+#   grup "aplikasi".
+# - peran: "admin". Hanya untuk admin.
+# - departemen: daftar departemen, misalnya ["IT", "Review"]. Hanya untuk user di salah satunya;
+#   admin ikut melihat, sama seperti dokumen berlabel departemen.
+
+[[catatan]]
+key = "panel-page-app-docs-resmi"
+tanggal = "2026-12-15"
+grup = "chat"
+judul = "Panel Bakase di app"
+teks = "Bakase di samping app tahu halaman yang sedang kamu buka dan ikut mencari panduan resmi Microsoft untuk halaman itu. Perlu extension 0.6.0: perbarui lewat Bantuan → Pasang Bakase."
+
+[[catatan]]
+key = "counting-app-unduhan-monitoring"
+tanggal = "2026-12-15"
+grup = "aplikasi"
+aplikasi = "counting-app"
+judul = "Counting app"
+teks = "Unduhan portal laporan ERP bisa langsung dipakai: Release Product untuk PRODUCT, Inventory Transaction report untuk NEXT_USAGES."
+
+[[catatan]]
+key = "preview-pdf-tajam"
+tanggal = "2026-12-15"
+grup = "chat"
+judul = "Preview PDF"
+teks = "Tetap tajam saat diperbesar: sesaat buram, lalu tajam dari atas ke bawah. Tahan Ctrl sambil scroll di atas halaman untuk zoom."
+
+[[catatan]]
+key = "counting-app-tiga-langkah"
+tanggal = "2026-12-15"
+grup = "aplikasi"
+aplikasi = "counting-app"
+judul = "Counting app"
+teks = "Sekarang 3 langkah: pilih periode, unggah file, cek hasil."
+
+[[catatan]]
+key = "preview-excel-pilih-baris-kolom"
+tanggal = "2026-12-15"
+grup = "chat"
+judul = "Preview Excel"
+teks = "Klik nomor baris atau huruf kolom untuk memilih satu baris atau kolom penuh."
+
+[[catatan]]
+key = "jawaban-dihentikan-tetap"
+tanggal = "2026-12-15"
+grup = "chat"
+judul = "Jawaban yang dihentikan"
+teks = "Tetap tertulis Dihentikan setelah halaman dimuat ulang, tidak lagi jadi pesan merah."

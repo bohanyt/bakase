@@ -379,7 +379,7 @@ mod tests {
         assert!(rapikan(vec![t2.clone()], &k, true).is_empty());
         // Aktivitas proyek: tanpa foto/link tetap dipakai.
         assert_eq!(rapikan(vec![t2.clone()], &k, false).len(), 1);
-        // Kejadian 1 punya foto: model lupa memilih, foto kejadian dipakai.
+        // Kejadian 1 punya foto: VisionFn lupa memilih, foto kejadian dipakai.
         let mut t1 = t2.clone();
         t1.kejadian = vec![1];
         let hasil = rapikan(vec![t1], &k, true);

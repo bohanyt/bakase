@@ -270,7 +270,7 @@ mod tests {
                 (3,'lokal@example.test','C','','user',0),
                 (4,'lokal2@example.test','D','','user',0);
              INSERT INTO microsoft_identities VALUES ('tid','oid',2);
-             INSERT INTO conversations VALUES ('chat',3,'',0,0), ('kosong',4,'',0,0);
+             INSERT INTO conversations (id, user_id, title, created_at, updated_at) VALUES ('chat',3,'',0,0), ('kosong',4,'',0,0);
              INSERT INTO messages (id,conversation_id,role,content,created_at) VALUES
                 (1,'chat','user','uji',0),(2,'chat','assistant','uji',0);
              INSERT INTO conversation_compactions (conversation_id,through_message_id,content)

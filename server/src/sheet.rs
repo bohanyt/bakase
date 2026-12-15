@@ -5060,7 +5060,7 @@ mod tests {
                 "{t}"
             );
         }
-        // Hasil uji tarik sesudah baris kosong bukan lanjutan daftar stok.
+        // Hasil uji contoh sesudah baris kosong bukan lanjutan daftar stok.
         for spec in [
             [
                 ["Tensile strength", "490", "MPa"],

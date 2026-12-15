@@ -1,18 +1,33 @@
-import { ArrowLeftIcon, UploadSimpleIcon } from "@phosphor-icons/react";
-import { useEffect, useRef, useState } from "react";
-import type { FormEvent } from "react";
+import { ArrowLeftIcon, CaretRightIcon, TrashIcon, UploadSimpleIcon } from "@phosphor-icons/react";
+import { useEffect, useRef, useState, useSyncExternalStore } from "react";
+import type { FormEvent, ReactNode, Ref } from "react";
 import { api } from "./api";
 import { formatSize } from "./messages";
 import { fullDateTime } from "./time";
-import { SambunganGlpiBox, StatusGlpi } from "./LaporanItGlpi";
+import { ConfirmDialog, type Confirmation } from "./ConfirmDialog";
+import { DialogGlpi, StatusGlpi } from "./LaporanItGlpi";
 import { StatusJob, TinjauPekerjaan } from "./LaporanItReview";
 import { TinjauRapat } from "./LaporanItRapat";
-import { LAPORAN_IT, PEKERJAAN, labelJenis, masalahFile, pekerjaanRapat, unggahLaporan } from "./laporanItApi";
+import { LAPORAN_IT, PEKERJAAN, labelJenis, masalahFile, menungguKamu, pekerjaanRapat, unggahLaporan } from "./laporanItApi";
 import type { DetailPekerjaan, Pekerjaan, SambunganGlpi } from "./laporanItApi";
+import { barisBerikutnya, konfirmasiHapus } from "./laporanItHapus";
 import { TarikWhatsApp, type IngatanWa } from "./LaporanItWa";
+import { usePageHead } from "./pageHead";
 import { originPanel } from "./waBridge";
 import { extensionMendukungWa, VERSI_EXTENSION_WA } from "./waData";
 import "./LaporanIt.css";
+
+/** Bagian halaman daftar yang tampil sebagai tab di lebar sempit. */
+export type Bagian = "wa" | "unggah" | "pekerjaan";
+
+/** Lebar panel extension; di sini ketiga bagian jadi tab. Konten halaman ±490 px. */
+const SEMPIT = "(max-width: 540px)";
+
+function ikutiSempit(ubah: () => void) {
+  const media = window.matchMedia(SEMPIT);
+  media.addEventListener("change", ubah);
+  return () => media.removeEventListener("change", ubah);
+}
 
 function pesan(e: unknown) {
   return e instanceof Error ? e.message : "Pekerjaan tidak bisa dimuat. Coba lagi.";
@@ -23,8 +38,12 @@ export function LaporanItPage({ onKembali, awal = null }: { onKembali: () => voi
   const [id, setId] = useState<string | null>(awal);
   const [detail, setDetail] = useState<DetailPekerjaan | null>(null);
   const [glpi, setGlpi] = useState<SambunganGlpi | null>(null);
-  // Form token dibuka dari Ganti token di kepala halaman.
-  const [gantiToken, setGantiToken] = useState(false);
+  // Dialog token GLPI dan konfirmasi hapus; isinya tombol pembuka untuk mengembalikan fokus.
+  const [dialogGlpi, setDialogGlpi] = useState<HTMLElement | null>(null);
+  const [konfirmasi, setKonfirmasi] = useState<Confirmation | null>(null);
+  const judulDaftar = useRef<HTMLHeadingElement>(null);
+  // Diisi setelah hapus berhasil; dipakai sekali setelah daftar digambar ulang.
+  const fokusSesudahHapus = useRef<HTMLElement | "judul" | null>(null);
   const [muat, setMuat] = useState(0);
   const [muatGlpi, setMuatGlpi] = useState(0);
   const [galatMuat, setGalatMuat] = useState("");
@@ -32,9 +51,15 @@ export function LaporanItPage({ onKembali, awal = null }: { onKembali: () => voi
   const [error, setError] = useState("");
   const [sibuk, setSibuk] = useState(false);
   const [progress, setProgress] = useState<{ id: string; byte: number } | null>(null);
-  const [originWa, setOriginWa] = useState<string | null>(null);
+  // undefined selama origin panel masih dicek.
+  const [originWa, setOriginWa] = useState<string | null>();
   // Tarik ulang tetap tersedia setelah pekerjaan hasil tarikan dibuka lalu ditutup.
   const [ingatanWa, setIngatanWa] = useState<IngatanWa | null>(null);
+  const [pilihanBagian, setBagian] = useState<Bagian | null>(null);
+  const sempit = useSyncExternalStore(ikutiSempit, () => window.matchMedia(SEMPIT).matches);
+  const waTerbaru = extensionMendukungWa(window.location.search);
+  // Extension lama tidak bisa menarik WhatsApp, jadi tab awalnya Unggah file.
+  const bagian = pilihanBagian ?? (waTerbaru ? "wa" : "unggah");
 
   useEffect(() => {
     let aktif = true;
@@ -70,20 +95,43 @@ export function LaporanItPage({ onKembali, awal = null }: { onKembali: () => voi
       } catch (e) {
         if (aktif) setGalatMuat(pesan(e));
       } finally {
-        if (aktif && jalan) timer = setTimeout(() => void segarkan(), 1800);
+        // Tab tersembunyi tidak ditanya terus; lanjut saat terlihat lagi.
+        if (aktif && jalan && !document.hidden) timer = setTimeout(() => void segarkan(), 1800);
+        menunggu = aktif && jalan && document.hidden;
       }
     }
+    let menunggu = false;
+    const terlihat = () => {
+      if (!document.hidden && menunggu) {
+        menunggu = false;
+        void segarkan();
+      }
+    };
+    document.addEventListener("visibilitychange", terlihat);
     void segarkan();
-    return () => { aktif = false; clearTimeout(timer); };
+    return () => {
+      aktif = false;
+      clearTimeout(timer);
+      document.removeEventListener("visibilitychange", terlihat);
+    };
   }, [id, muat]);
+
+  useEffect(() => {
+    const tujuan = fokusSesudahHapus.current;
+    if (!tujuan || id) return;
+    fokusSesudahHapus.current = null;
+    (tujuan !== "judul" && tujuan.isConnected ? tujuan : judulDaftar.current)?.focus();
+  }, [id, jobs]);
 
   function buka(job: string | null) {
     setId(job);
-    setGantiToken(false);
     setDetail(null);
     setError("");
     setGalatMuat("");
   }
+
+  const judul = id ? (detail?.pekerjaan.nama ?? jobs?.find((j) => j.id === id)?.nama ?? "Laporan IT") : "Laporan IT";
+  const panel = usePageHead(judul, id ? "Kembali ke Laporan IT" : "Kembali ke Aplikasi", id ? () => buka(null) : onKembali);
 
   function simpanJob(job: Pekerjaan) {
     setJobs((list) => {
@@ -94,8 +142,15 @@ export function LaporanItPage({ onKembali, awal = null }: { onKembali: () => voi
 
   async function unggah(file: File, keterangan: string, mulai: string) {
     setError("");
+    // Di lebar sempit pekerjaan baru langsung terlihat di tab Pekerjaan, sekali per unggahan.
+    let pindah = true;
+    const catat = (job: Pekerjaan) => {
+      simpanJob(job);
+      if (pindah) setBagian("pekerjaan");
+      pindah = false;
+    };
     try {
-      await unggahLaporan(file, keterangan, simpanJob, (id, byte) => setProgress({ id, byte }), mulai);
+      await unggahLaporan(file, keterangan, catat, (id, byte) => setProgress({ id, byte }), mulai);
     } catch (e) {
       setError(pesan(e));
       throw e;
@@ -118,84 +173,72 @@ export function LaporanItPage({ onKembali, awal = null }: { onKembali: () => voi
     }
   }
 
-  function hapus(job: string) {
-    if (!window.confirm("Hapus pekerjaan ini? File dan draf di Bakase akan dihapus.")) return;
-    void aksi(async () => {
+  function hapus(job: string, tombol: HTMLElement) {
+    setKonfirmasi(konfirmasiHapus(tombol, () => void aksi(async () => {
       await api(PEKERJAAN + "/" + job, { method: "DELETE" });
+      fokusSesudahHapus.current = barisBerikutnya(tombol) ?? "judul";
       setJobs((list) => list?.filter((j) => j.id !== job) ?? null);
       if (job === id) buka(null);
-    });
+    })));
   }
 
-  const sambunganGlpi = (onTutup?: () => void) => (
-    <SambunganGlpiBox
-      sambungan={glpi}
-      galatMuat={galatGlpi}
-      onCobaLagi={() => setMuatGlpi((n) => n + 1)}
-      onHubungkan={async (token) => {
-        setGlpi(await api<SambunganGlpi>(LAPORAN_IT + "/glpi", { body: { token } }));
-        setGalatGlpi("");
-      }}
-      onPutuskan={async () => {
-        await api(LAPORAN_IT + "/glpi", { method: "DELETE" });
-        setGlpi({ terhubung: false, nama: null });
-        setGalatGlpi("");
-      }}
-      onTutup={onTutup}
-    />
-  );
-  const sambungan = sambunganGlpi();
+  // Di panel bagian WhatsApp sudah disiapkan selama origin dicek, supaya tata letaknya tidak berganti.
+  const isiWa = !panel || originWa === null ? undefined
+    : !originWa ? null
+    : waTerbaru ? <TarikWhatsApp origin={originWa} ingatan={ingatanWa} onIngat={setIngatanWa} onPekerjaan={simpanJob} onSelesai={() => setMuat((n) => n + 1)} />
+    : <p className="laporan-meta laporan-isi">Perbarui extension Bakase ke versi {VERSI_EXTENSION_WA} untuk menarik chat dari WhatsApp Web.</p>;
+  const statusGlpi = <StatusGlpi sambungan={glpi} galat={galatGlpi} onCobaLagi={() => setMuatGlpi((n) => n + 1)} onBuka={setDialogGlpi} />;
 
   return (
-    <div className="page docs-page laporan-it">
-      <button type="button" className="laporan-kembali" onClick={id ? () => buka(null) : onKembali}>
-        <ArrowLeftIcon size={16} aria-hidden /> {id ? "Laporan IT" : "Aplikasi"}
-      </button>
+    <div className={"page docs-page laporan-it" + (panel ? " laporan-di-panel" : "")}>
+      {/* Di panel tombol kembali dan judul ada di kepala panel. */}
+      {!panel && (
+        <button type="button" className="laporan-kembali" onClick={id ? () => buka(null) : onKembali}>
+          <ArrowLeftIcon size={16} aria-hidden /> {id ? "Laporan IT" : "Aplikasi"}
+        </button>
+      )}
       <section className="laporan-layar" aria-label={id ? "Tinjau pekerjaan" : "Laporan IT"}>
-        {id ? (
-          <>
-            {detail && pekerjaanRapat(detail.pekerjaan) ? (
-              <TinjauRapat
-                key={id}
-                detail={detail}
-                sibuk={sibuk}
-                onSimpan={(buang) => void aksi(() => api(PEKERJAAN + "/" + id + "/simpan", { body: { buang } }))}
-                onUlang={() => void aksi(() => api(PEKERJAAN + "/" + id + "/ulang", { method: "POST" }))}
-                onHapus={() => hapus(id)}
-              />
-            ) : detail ? (
-              <TinjauPekerjaan
-                key={id}
-                detail={detail}
-                sibuk={sibuk}
-                terhubung={glpi?.terhubung === true}
-                onPilih={(nama) => void aksi(() => api(PEKERJAAN + "/" + id + "/pemilik", { body: { nama } }))}
-                onKirim={(buang) => void aksi(() => api(PEKERJAAN + "/" + id + "/kirim", { body: { buang } }))}
-                onUlang={() => void aksi(() => api(PEKERJAAN + "/" + id + "/ulang", { method: "POST" }))}
-                onHapus={() => hapus(id)}
-              />
-            ) : !galatMuat && <p className="laporan-isi laporan-meta" role="status">Memuat pekerjaan…</p>}
-            {detail && !pekerjaanRapat(detail.pekerjaan) && detail.pekerjaan.status !== "terkirim" && <div className="laporan-isi">{sambungan}</div>}
-          </>
-        ) : (
-          <>
-            <header className="laporan-kepala laporan-judul">
-              <h2>Laporan IT</h2>
-              {glpi?.terhubung && <StatusGlpi nama={glpi.nama} buka={gantiToken} onBuka={setGantiToken} />}
-            </header>
-            <div className="laporan-isi">
-              {glpi?.terhubung && gantiToken && sambunganGlpi(() => setGantiToken(false))}
-              {originWa && extensionMendukungWa(window.location.search) ? (
-                <TarikWhatsApp origin={originWa} ingatan={ingatanWa} onIngat={setIngatanWa} onPekerjaan={simpanJob} onSelesai={() => setMuat((n) => n + 1)} />
-              ) : originWa ? (
-                <p className="laporan-meta">Perbarui extension Bakase ke versi {VERSI_EXTENSION_WA} untuk menarik chat dari WhatsApp Web.</p>
-              ) : null}
-              <KotakUnggah onUnggah={unggah} />
-              {!glpi?.terhubung && sambungan}
-            </div>
-            <DaftarPekerjaan jobs={jobs} progress={progress} disabled={sibuk} onBuka={buka} onHapus={hapus} />
-          </>
+        {id && (
+          detail && pekerjaanRapat(detail.pekerjaan) ? (
+            <TinjauRapat
+              key={id}
+              detail={detail}
+              sibuk={sibuk}
+              onSimpan={(buang) => void aksi(() => api(PEKERJAAN + "/" + id + "/simpan", { body: { buang } }))}
+              onUlang={() => void aksi(() => api(PEKERJAAN + "/" + id + "/ulang", { method: "POST" }))}
+              onHapus={(tombol) => hapus(id, tombol)}
+            />
+          ) : detail ? (
+            <TinjauPekerjaan
+              key={id}
+              detail={detail}
+              sibuk={sibuk}
+              terhubung={glpi?.terhubung === true}
+              glpi={detail.pekerjaan.status !== "terkirim" && (glpi || galatGlpi) ? statusGlpi : undefined}
+              onPilih={(nama) => void aksi(() => api(PEKERJAAN + "/" + id + "/pemilik", { body: { nama } }))}
+              onKirim={(buang) => void aksi(() => api(PEKERJAAN + "/" + id + "/kirim", { body: { buang } }))}
+              onUlang={() => void aksi(() => api(PEKERJAAN + "/" + id + "/ulang", { method: "POST" }))}
+              onHapus={(tombol) => hapus(id, tombol)}
+            />
+          ) : !galatMuat && <p className="laporan-meta" role="status">Memuat pekerjaan…</p>
         )}
+        {/* Daftar tetap terpasang saat pekerjaan dibuka, supaya tarikan WhatsApp dan unggahan yang
+            sedang berjalan tidak terputus. */}
+        <div hidden={!!id}>
+          <header className="laporan-kepala laporan-judul">
+            <h2>Laporan IT</h2>
+            {(glpi || galatGlpi) && statusGlpi}
+          </header>
+          <BagianLaporan
+            bagian={bagian}
+            onBagian={setBagian}
+            sempit={sempit}
+            jumlah={jobs?.length}
+            wa={isiWa}
+            unggah={<KotakUnggah onUnggah={unggah} />}
+            pekerjaan={<DaftarPekerjaan jobs={jobs} progress={progress} disabled={sibuk} judulRef={judulDaftar} onBuka={buka} onHapus={hapus} />}
+          />
+        </div>
         {(error || galatMuat) && (
           <p className="form-error" role="alert">
             {error || galatMuat}{" "}
@@ -203,7 +246,82 @@ export function LaporanItPage({ onKembali, awal = null }: { onKembali: () => voi
           </p>
         )}
       </section>
+      {dialogGlpi && (
+        <DialogGlpi
+          pembuka={dialogGlpi}
+          onTutup={() => setDialogGlpi(null)}
+          sambungan={glpi}
+          galatMuat={galatGlpi}
+          onCobaLagi={() => setMuatGlpi((n) => n + 1)}
+          onHubungkan={async (token) => {
+            setGlpi(await api<SambunganGlpi>(LAPORAN_IT + "/glpi", { body: { token } }));
+            setGalatGlpi("");
+          }}
+          onPutuskan={async () => {
+            await api(LAPORAN_IT + "/glpi", { method: "DELETE" });
+            setGlpi({ terhubung: false, nama: null });
+            setGalatGlpi("");
+          }}
+        />
+      )}
+      {konfirmasi && <ConfirmDialog confirmation={konfirmasi} onClose={() => setKonfirmasi(null)} />}
     </div>
+  );
+}
+
+const TAB_BAGIAN: [Bagian, string][] = [["wa", "WhatsApp Web"], ["unggah", "Unggah file"], ["pekerjaan", "Pekerjaan"]];
+
+/** Tarik WhatsApp (hanya di panel), unggah, dan daftar pekerjaan. Di lebar sempit ketiganya jadi
+ * tab supaya pekerjaan tidak tertimbun di bawah dua layar; di lebar biasa ditumpuk. Susunannya
+ * selalu sama dan bagian yang tidak dipilih hanya disembunyikan, jadi unggahan atau tarikan yang
+ * sedang berjalan tidak terputus saat tab atau lebar berganti. */
+export function BagianLaporan({ bagian, onBagian, sempit, jumlah, wa, unggah, pekerjaan }: {
+  bagian: Bagian;
+  onBagian: (bagian: Bagian) => void;
+  sempit: boolean;
+  /** Jumlah pekerjaan di tab Pekerjaan; kosong selama memuat. */
+  jumlah?: number;
+  /** Tarik WhatsApp Web. undefined: tidak ada (di luar panel), jadi tanpa tab; null: sedang disiapkan. */
+  wa: ReactNode | undefined;
+  unggah: ReactNode;
+  pekerjaan: ReactNode;
+}) {
+  const isi: Record<Bagian, ReactNode> = { wa, unggah, pekerjaan };
+  const tab = sempit && wa !== undefined;
+  return (
+    <>
+      {tab && (
+        <div className="search-tabs docs-tabs" role="tablist" aria-label="Bagian Laporan IT">
+          {TAB_BAGIAN.map(([kode, label]) => (
+            <button
+              key={kode}
+              id={"laporan-tab-" + kode}
+              type="button"
+              role="tab"
+              aria-selected={bagian === kode}
+              aria-controls={"laporan-bagian-" + kode}
+              onClick={() => onBagian(kode)}
+            >
+              {label}
+              {kode === "pekerjaan" && jumlah !== undefined && <> <span className="tab-count">{jumlah}</span></>}
+            </button>
+          ))}
+        </div>
+      )}
+      <div className="laporan-bagian" data-bagian={tab ? bagian : undefined}>
+        {TAB_BAGIAN.map(([kode]) => (
+          <div
+            key={kode}
+            id={"laporan-bagian-" + kode}
+            data-isi={kode}
+            hidden={kode === "wa" && wa === undefined}
+            {...(tab ? { role: "tabpanel", "aria-labelledby": "laporan-tab-" + kode } : {})}
+          >
+            {isi[kode]}
+          </div>
+        ))}
+      </div>
+    </>
   );
 }
 
@@ -283,35 +401,44 @@ export function DaftarPekerjaan({
   jobs,
   progress,
   disabled,
+  judulRef,
   onBuka,
   onHapus,
 }: {
   jobs: Pekerjaan[] | null;
   progress: { id: string; byte: number } | null;
   disabled: boolean;
+  /** Judul daftar menerima fokus kalau pekerjaan terakhir dihapus. */
+  judulRef?: Ref<HTMLHeadingElement>;
   onBuka: (id: string) => void;
-  onHapus: (id: string) => void;
+  onHapus: (id: string, tombol: HTMLElement) => void;
 }) {
+  const menunggu = jobs?.filter(menungguKamu).length ?? 0;
   return (
     <section className="laporan-daftar">
-      <h3>Pekerjaan</h3>
+      <div className="laporan-sub">
+        <h3 ref={judulRef} tabIndex={-1}>Pekerjaan</h3>
+        {!!jobs?.length && <span>{jobs.length} pekerjaan{menunggu > 0 && ` · ${menunggu} perlu kamu cek`}</span>}
+      </div>
       {jobs === null && <p className="laporan-meta" role="status">Memuat…</p>}
       {jobs?.length === 0 && <p className="laporan-meta">Belum ada pekerjaan.</p>}
       {!!jobs?.length && (
         <ul className="laporan-jobs">
           {jobs.map((job) => (
             <li key={job.id}>
-              <div>
+              <button type="button" className="laporan-job-buka" onClick={() => onBuka(job.id)}>
                 <strong>{job.nama}</strong>
-                <div className="laporan-meta">{labelJenis(job)} · {fullDateTime(job.dibuat)}</div>
-              </div>
-              <div className="laporan-meta">
+                <span className="laporan-meta">{labelJenis(job)} · {fullDateTime(job.dibuat)}</span>
+              </button>
+              <span className="laporan-job-status">
+                {menungguKamu(job) && <span className="laporan-titik" aria-hidden="true" />}
                 <StatusJob job={job} byte={progress?.id === job.id ? progress.byte : undefined} />
-              </div>
-              <div className="laporan-aksi">
-                <button type="button" className="laporan-tombol" onClick={() => onBuka(job.id)} aria-label={"Buka " + job.nama}>Buka</button>
-                {job.status === "gagal" && <button type="button" className="laporan-tombol" disabled={disabled} onClick={() => onHapus(job.id)} aria-label={"Hapus " + job.nama}>Hapus</button>}
-              </div>
+              </span>
+              {job.status === "gagal" ? (
+                <button type="button" className="icon-btn laporan-job-hapus" disabled={disabled} onClick={(e) => onHapus(job.id, e.currentTarget)} aria-label={"Hapus " + job.nama} title="Hapus">
+                  <TrashIcon size={17} aria-hidden />
+                </button>
+              ) : <CaretRightIcon className="laporan-job-panah" size={15} aria-hidden />}
             </li>
           ))}
         </ul>

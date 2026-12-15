@@ -1,6 +1,7 @@
 import { createContext, useContext, useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { FileIcon } from "./FileIcon";
-import { kindLabel, placeLabel, sourceName, type SourceRef } from "./messages";
+import { kindLabel, listedSources, placeLabel, sourceName, thumbnailSource, type SourceRef } from "./messages";
+import { SourcePageImage } from "./PageThumbnail";
 
 type OpenCard = { group: string; chunks: string[]; pinned: boolean };
 type CardContext = {
@@ -26,6 +27,41 @@ function positionCard(card: HTMLElement, button: HTMLElement) {
   card.style.maxHeight = `${Math.max(0, putAbove ? above : below)}px`;
   card.style.left = `${Math.max(margin, Math.min(left, clientWidth - card.offsetWidth - margin))}px`;
   card.style.top = `${putAbove ? top - card.offsetHeight - gap : bottom + gap}px`;
+}
+
+/** Kartu ikut pindah saat halaman digulir, jendela diubah, atau isinya menyusut (gambar halaman gagal). */
+function followAnchor(card: HTMLElement | null, anchor: () => HTMLElement | null) {
+  const reposition = () => {
+    const button = anchor();
+    if (card && button) positionCard(card, button);
+  };
+  const resize = new ResizeObserver(reposition);
+  if (card) resize.observe(card);
+  document.addEventListener("scroll", reposition, true);
+  window.addEventListener("resize", reposition);
+  return () => {
+    resize.disconnect();
+    document.removeEventListener("scroll", reposition, true);
+    window.removeEventListener("resize", reposition);
+  };
+}
+
+/** Baris kartu sumber. Halaman PDF pertama ikut tampil sebagai gambar. */
+function SourceRows({ sources, onOpen }: { sources: readonly SourceRef[]; onOpen: (source: SourceRef) => void }) {
+  const thumbnail = thumbnailSource(sources);
+  return sources.map((source) => {
+    const place = (source.file && "File Saya") || source.image?.place || (source.sheet && `Sheet ${source.sheet}`) || placeLabel(source.kind, source.page);
+    return (
+      <button key={source.chunk_id} type="button" className="source-pop-row" onClick={() => onOpen(source)}>
+        {source === thumbnail && <SourcePageImage source={source} />}
+        <span aria-hidden="true"><FileIcon kind={source.kind} size={17} /></span>
+        <span>
+          <strong>{sourceName(source)}</strong>
+          <small>{place || kindLabel(source.kind)}{source.scan ? " · scan" : ""}</small>
+        </span>
+      </button>
+    );
+  });
 }
 
 export function SourceCards({ sources, onOpen, children }: {
@@ -97,14 +133,9 @@ export function SourceCards({ sources, onOpen, children }: {
   const open = !!active;
   useEffect(() => {
     if (!open) return;
-    const reposition = () => {
-      if (pop.current && anchor.current?.isConnected) positionCard(pop.current, anchor.current);
-    };
-    document.addEventListener("scroll", reposition, true);
-    window.addEventListener("resize", reposition);
+    const stop = followAnchor(pop.current, () => anchor.current?.isConnected ? anchor.current : null);
     return () => {
-      document.removeEventListener("scroll", reposition, true);
-      window.removeEventListener("resize", reposition);
+      stop();
       cancelClose();
     };
   }, [open]);
@@ -131,22 +162,11 @@ export function SourceCards({ sources, onOpen, children }: {
           }}
           onPointerEnter={cancelClose} onPointerLeave={scheduleClose}>
           <span className="source-pop-title" aria-hidden="true">Sumber bagian ini</span>
-          {selected.map((source) => {
-            const place = source.image?.place || (source.sheet && `Sheet ${source.sheet}`) || placeLabel(source.kind, source.page);
-            return (
-              <button key={source.chunk_id} type="button" className="source-pop-row" onClick={() => {
-                close();
-                anchor.current?.focus();
-                onOpen(source);
-              }}>
-                <span aria-hidden="true"><FileIcon kind={source.kind} size={17} /></span>
-                <span>
-                  <strong>{sourceName(source)}</strong>
-                  <small>{place || kindLabel(source.kind)}{source.scan ? " · scan" : ""}</small>
-                </span>
-              </button>
-            );
-          })}
+          <SourceRows sources={selected} onOpen={(source) => {
+            close();
+            anchor.current?.focus();
+            onOpen(source);
+          }} />
         </span>
       </div>
     </SourceCardContext.Provider>
@@ -179,5 +199,51 @@ export function SourceChip({ group, sources }: { group: string; sources: SourceR
       <span className="source-title">{sourceName(first)}</span>
       {more > 0 && <strong className="source-more">+{more}</strong>}
     </button>
+  );
+}
+
+/** Tombol "N sumber" di bawah jawaban: semua dokumen yang dikutip, dalam kartu yang sama. */
+export function SourceList({ sources, onOpen }: { sources: readonly SourceRef[]; onOpen: (source: SourceRef) => void }) {
+  const id = useId();
+  const button = useRef<HTMLButtonElement>(null);
+  const pop = useRef<HTMLDivElement>(null);
+  const [open, setOpen] = useState(false);
+  const listed = listedSources(sources);
+
+  useEffect(() => {
+    if (!open) return;
+    return followAnchor(pop.current, () => button.current);
+  }, [open]);
+
+  if (!listed.length) return null;
+  const kinds = [...new Set(listed.map((source) => source.kind))].slice(0, 3);
+  return (
+    <>
+      <button ref={button} type="button" className="sources-btn" popoverTarget={id} aria-expanded={open} aria-controls={id}>
+        <span className="sources-btn-icons" aria-hidden="true">
+          {kinds.map((kind) => <span key={kind} className="source-chip-icon"><FileIcon kind={kind} size={13} /></span>)}
+        </span>
+        {listed.length} sumber
+      </button>
+      <div ref={pop} id={id} className="source-pop" popover="auto" role="group" aria-label="Sumber jawaban ini"
+        onBeforeToggle={(event) => {
+          // Ukuran kartu baru diketahui setelah terbuka; sampai diletakkan, kartu disembunyikan.
+          if (event.newState === "open") event.currentTarget.style.visibility = "hidden";
+        }}
+        onToggle={(event) => {
+          const card = event.currentTarget;
+          setOpen(event.newState === "open");
+          if (event.newState !== "open" || !button.current) return;
+          positionCard(card, button.current);
+          card.style.visibility = "";
+        }}>
+        <span className="source-pop-title" aria-hidden="true">Sumber jawaban ini</span>
+        <SourceRows sources={listed} onOpen={(source) => {
+          pop.current?.hidePopover();
+          button.current?.focus();
+          onOpen(source);
+        }} />
+      </div>
+    </>
   );
 }

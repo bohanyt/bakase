@@ -214,7 +214,19 @@ pub(crate) fn insert_session(
     Ok(n == 1)
 }
 
-const BIG_FIVE_SESSION: &str = "EXISTS (
+/// Larangan impor yang menutup grant Big Five. Dipakai bersama oleh `BIG_FIVE_SESSION` dan
+/// `BIG_FIVE_ACCOUNT` supaya aturannya tidak berbeda; membutuhkan alias `p` (email utama) dan `u`.
+macro_rules! big_five_bans {
+    () => {
+        "SELECT 1 FROM imported_access_bans b WHERE b.email IN (p.email, u.email)
+          UNION ALL
+          SELECT 1 FROM microsoft_addresses a JOIN imported_access_bans b ON b.email = a.email
+          WHERE a.user_id = u.id"
+    };
+}
+
+const BIG_FIVE_SESSION: &str = concat!(
+    "EXISTS (
     SELECT 1 FROM microsoft_identities i
     JOIN microsoft_primary_emails p ON p.user_id = i.user_id
     JOIN big_five_grants g ON g.email = p.email
@@ -222,29 +234,38 @@ const BIG_FIVE_SESSION: &str = "EXISTS (
       AND p.email = s.microsoft_email
       AND s.microsoft_verified_emails IS NOT NULL
       AND NOT EXISTS (
-          SELECT 1 FROM imported_access_bans b WHERE b.email IN (p.email, u.email)
-          UNION ALL
           SELECT 1 FROM json_each(s.microsoft_verified_emails) e
           JOIN imported_access_bans b ON b.email = e.value
           UNION ALL
-          SELECT 1 FROM microsoft_addresses a JOIN imported_access_bans b ON b.email = a.email
-          WHERE a.user_id = u.id
+          ",
+    big_five_bans!(),
+    "
       )
-)";
+)"
+);
 
-fn session_departments(
-    row: &rusqlite::Row<'_>,
-    departments: usize,
-    verified: usize,
-) -> rusqlite::Result<Vec<String>> {
-    let mut departments = crate::access::from_row(row, departments)?;
-    departments.retain(|department| !crate::acl::is_big_five(department));
-    if row.get::<_, bool>(verified)? {
-        departments.push(crate::acl::BIG_FIVE.to_owned());
-        crate::access::sort_departments(&mut departments);
-    }
-    Ok(departments)
+/// Departemen user untuk sesi, dibaca lewat `access::current_departments`. Label Big Five tidak
+/// pernah menjadi departemen; aksesnya hanya dari grant ARCHIVE (`BIG_FIVE_SESSION`).
+fn session_departments(row: &rusqlite::Row<'_>, column: usize) -> rusqlite::Result<Vec<String>> {
+    Ok(crate::access::current_departments(crate::access::from_row(
+        row, column,
+    )?))
 }
+
+/// Grant Big Five yang tercatat untuk akun, tanpa syarat sesi. Hanya untuk tampilan admin;
+/// akses tetap memakai `BIG_FIVE_SESSION`.
+pub(crate) const BIG_FIVE_ACCOUNT: &str = concat!(
+    "EXISTS (
+    SELECT 1 FROM microsoft_primary_emails p
+    JOIN big_five_grants g ON g.email = p.email
+    WHERE p.user_id = u.id
+      AND NOT EXISTS (
+          ",
+    big_five_bans!(),
+    "
+      )
+)"
+);
 
 /// Mencari user aktif pemilik token. Masa sesi diperpanjang kalau sudah lewat
 /// separuh, tetapi tidak melewati umur maksimum sejak masuk; nilai kedua bernilai
@@ -274,7 +295,8 @@ pub(crate) async fn session_user(
                                 id: r.get(0)?,
                                 email: r.get(1)?,
                                 name: r.get(2)?,
-                                departments: session_departments(r, 3, 6)?,
+                                departments: session_departments(r, 3)?,
+                                big_five: r.get(6)?,
                                 role: Role::parse(&r.get::<_, String>(4)?).unwrap_or(Role::User),
                             },
                             r.get::<_, i64>(5)?,
@@ -337,16 +359,18 @@ pub async fn access_unchanged(
                 params![session, now(), id],
                 |r| {
                     Ok((
-                        session_departments(r, 0, 2)?,
+                        session_departments(r, 0)?,
                         Role::parse(&r.get::<_, String>(1)?).unwrap_or(Role::User),
+                        r.get::<_, bool>(2)?,
                     ))
                 },
             )
             .optional()?)
         })
         .await?;
-    Ok(current
-        .is_some_and(|(departments, role)| departments == user.departments && role == user.role))
+    Ok(current.is_some_and(|(departments, role, big_five)| {
+        departments == user.departments && role == user.role && big_five == user.big_five
+    }))
 }
 
 /// Tempat extractor `AuthUser` menitipkan token yang sesinya baru diperpanjang,
@@ -419,6 +443,7 @@ pub struct LoginLimiter {
     attempts: Mutex<HashMap<String, (u32, i64)>>,
     logins: Mutex<Buckets>,
     registrations: Mutex<Buckets>,
+    microsoft_starts: Mutex<Buckets>,
     rates: Rates,
 }
 
@@ -446,6 +471,11 @@ struct Rates {
     /// sehari untuk memenuhi `MAX_PENDING`.
     register: Rate,
     register_total: Rate,
+    /// Mulai login Microsoft menulis satu baris `microsoft_flows` yang hidup 10 menit dan bisa
+    /// memanggil Microsoft untuk kunci token, tanpa login. Jatahnya sendiri dan longgar, supaya
+    /// banyak orang di balik satu alamat tetap bisa masuk di jam sibuk, tetapi banjir tertahan.
+    microsoft: Rate,
+    microsoft_total: Rate,
 }
 
 impl Default for Rates {
@@ -456,6 +486,8 @@ impl Default for Rates {
             login_total: rate(600.0, 600.0),
             register: rate(10.0, 10.0 / 60.0),
             register_total: rate(60.0, 1.0),
+            microsoft: rate(300.0, 120.0),
+            microsoft_total: rate(600.0, 600.0),
         }
     }
 }
@@ -537,6 +569,8 @@ impl LoginLimiter {
                 login_total: open,
                 register: open,
                 register_total: open,
+                microsoft: open,
+                microsoft_total: open,
             },
             ..Self::default()
         }
@@ -549,6 +583,17 @@ impl LoginLimiter {
             device,
             self.rates.login,
             self.rates.login_total,
+        )
+    }
+
+    /// Memakai satu jatah perangkat dan satu jatah total untuk mulai login Microsoft.
+    pub(crate) fn take_microsoft_start(&self, device: &str) -> Result<(), ApiError> {
+        let rates = &self.rates;
+        Self::take(
+            &self.microsoft_starts,
+            device,
+            rates.microsoft,
+            rates.microsoft_total,
         )
     }
 
@@ -637,7 +682,7 @@ impl LoginLimiter {
 }
 
 /// Alamat perangkat pengirim request, sama seperti pembatas pertanyaan tanpa login.
-pub struct Device(String);
+pub struct Device(pub(crate) String);
 
 impl<S: Send + Sync> FromRequestParts<S> for Device {
     type Rejection = std::convert::Infallible;
@@ -816,7 +861,9 @@ pub async fn login(
                             id: r.get(0)?,
                             email: r.get(1)?,
                             name: r.get(2)?,
-                            departments: crate::access::from_row(r, 3)?,
+                            departments: session_departments(r, 3)?,
+                            // Big Five hanya berlaku di sesi Microsoft, bukan sesi password.
+                            big_five: false,
                             role: Role::parse(&r.get::<_, String>(4)?).unwrap_or(Role::User),
                         },
                         r.get::<_, String>(5)?,
@@ -1213,6 +1260,27 @@ mod tests {
         assert_eq!(b.take("baru", 2.0, one, all), Ok(()));
         assert_eq!(b.sources.len(), 1);
         assert_eq!(b.take("baru", 2.0, one, all), Err(Throttle::Source(1)));
+    }
+
+    #[test]
+    fn microsoft_start_has_its_own_device_quota() {
+        let l = LoginLimiter::default();
+        for _ in 0..300 {
+            assert!(l.take_microsoft_start("192.0.2.1").is_ok());
+        }
+        let err = l.take_microsoft_start("192.0.2.1").unwrap_err();
+        assert_eq!(
+            axum::response::IntoResponse::into_response(err).status(),
+            StatusCode::TOO_MANY_REQUESTS
+        );
+        assert!(
+            l.take_microsoft_start("192.0.2.2").is_ok(),
+            "perangkat lain tidak ikut"
+        );
+        assert!(
+            l.take_login("192.0.2.1").is_ok(),
+            "jatah masuk password terpisah"
+        );
     }
 
     #[test]

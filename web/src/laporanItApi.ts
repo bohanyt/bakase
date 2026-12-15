@@ -179,3 +179,13 @@ export async function unggahLaporan(
 export function urlTiket(nomor: number) {
   return "https://glpi.example.com/front/ticket.form.php?id=" + nomor;
 }
+
+/** Pekerjaan yang menunggu tindakan user; hanya ini yang diberi titik kuning di daftar. */
+export function menungguKamu(job: Pekerjaan) {
+  return (job.status === "siap_dicek" && !job.mengirim) || job.status === "perlu_pilih_nama";
+}
+
+/** Daftar yang dibuang setelah tombol Buang ditekan atau dibatalkan. */
+export function ubahPilihan(sebelum: string[], id: string, dibuang: boolean) {
+  return dibuang ? [...sebelum, id] : sebelum.filter((kunci) => kunci !== id);
+}

@@ -13,20 +13,17 @@ import {
 } from "@assistant-ui/react";
 import {
   ArrowUpIcon,
-  BrainIcon,
   CaretDownIcon,
-  CheckCircleIcon,
   CheckIcon,
   CopyIcon,
   DownloadSimpleIcon,
   EyeIcon,
   PaperclipIcon,
-  SpinnerGapIcon,
   StopIcon,
-  WarningCircleIcon,
 } from "@phosphor-icons/react";
 import { createContext, memo, useContext, useEffect, useImperativeHandle, useMemo, useRef, useState, type ComponentProps, type FormEvent, type Ref } from "react";
 import { Block, Streamdown, defaultComponents, defaultRemarkPlugins, parseMarkdownIntoBlocks, type BlockProps, type ControlsConfig, type ExtraProps } from "streamdown";
+import { AnswerTd, AnswerTh } from "./answerCells";
 import { ANSWER_PLUGINS, mermaidOptions } from "./answerVisuals";
 import { api } from "./api";
 import { AnswerRunning } from "./answerRunning";
@@ -41,9 +38,9 @@ import { workingMascotState } from "./mascotState";
 import { FileIcon } from "./FileIcon";
 import { PageButton } from "./PageButton";
 import { PageThumbnail } from "./PageThumbnail";
-import { formatSize, kindLabel, mergeThreadMessages, reloadThreadMessages, serverMessageId, thumbnailSource, type AnswerMeta, type ConversationDetail, type ConversationSummary, type SourceRef } from "./messages";
-import { PreviewContext } from "./previewContext";
-import { SourceCards, SourceChip } from "./SourceChip";
+import { answerEnd, formatSize, kindLabel, mergeThreadMessages, reloadThreadMessages, serverMessageId, thumbnailSource, type AnswerMeta, type ConversationDetail, type ConversationSummary, type SourceRef } from "./messages";
+import { PreviewContext, sourceTarget } from "./previewContext";
+import { SourceCards, SourceChip, SourceList } from "./SourceChip";
 import { ScanNotice } from "./ScanNotice";
 import { ImageGallery } from "./ImageGallery";
 import { formatMessage, lengthError, type Quote } from "./quote";
@@ -53,11 +50,7 @@ import { AttachmentChips, MessageAttachments } from "./Attachments";
 import { useAttachmentDraft, type AttachmentDraft } from "./attachmentDraft";
 import { ACCEPT } from "./attachment";
 import { useTheme } from "./theme";
-
-function formatSeconds(ms: number) {
-  const s = Math.max(1, Math.round(ms / 1000));
-  return s < 60 ? `${s} dtk` : `${Math.floor(s / 60)} mnt ${s % 60} dtk`;
-}
+import { WorkLine } from "./WorkLine";
 
 type RemarkPlugins = NonNullable<BlockProps["remarkPlugins"]>;
 const CitationContext = createContext({ known: new Map<number, SourceRef>(), tail: -1 });
@@ -88,7 +81,7 @@ function CitationLink(props: ComponentProps<"a"> & ExtraProps) {
   return <defaultComponents.a {...props} />;
 }
 
-const ANSWER_COMPONENTS = { img: BlockedImage, a: CitationLink };
+const ANSWER_COMPONENTS = { img: BlockedImage, a: CitationLink, td: AnswerTd, th: AnswerTh };
 const ANSWER_CONTROLS: ControlsConfig = {
   table: { copy: true, download: false, fullscreen: false },
   code: { copy: true, download: false },
@@ -106,7 +99,7 @@ function MarkdownText({ text }: { text: string }) {
   const tail = useMemo(() => running ? parseMarkdownIntoBlocks(text).length - 1 : -1, [running, text]);
   const citations = useMemo(() => ({ known, tail }), [known, tail]);
   return (
-    <SourceCards sources={sources ?? []} onOpen={(source) => open({ type: "source", source })}>
+    <SourceCards sources={sources ?? []} onOpen={(source) => open(sourceTarget(source))}>
       <AnswerRunning.Provider value={running}>
         <CitationContext.Provider value={citations}>
           <Streamdown
@@ -126,62 +119,48 @@ function MarkdownText({ text }: { text: string }) {
   );
 }
 
-function Reasoning({ text }: { text: string }) {
-  const [open, setOpen] = useState(false);
-  return (
-    <div className="reasoning">
-      <button type="button" className="reasoning-toggle" onClick={() => setOpen((o) => !o)} aria-expanded={open}>
-        <BrainIcon size={15} /> Pemikiran <CaretDownIcon size={14} className={open ? "rot" : ""} />
-      </button>
-      {open && <div className="reasoning-body">{text}</div>}
-    </div>
-  );
-}
+/** Pemikiran tidak dirender sebagai bagian pesan; `Work` menampilkannya di balik baris status. */
+const ANSWER_PARTS = { Text: MarkdownText };
 
-const WORKING_LABELS = {
-  focus: "Mencari dokumen",
-  mikir: "Sedang berpikir",
-  bicara: "Menjawab",
-};
-
-function WorkingTime() {
+/** Waktu, langkah, dan Pemikiran jawaban dalam satu baris. Lihat `WorkLine`. */
+function Work() {
   const custom = useAuiState((s) => s.message.metadata?.custom as AnswerMeta | undefined);
   const state = useAuiState((s) => s.message.status?.type === "running"
     ? workingMascotState(s.message.content, s.message.metadata.custom as AnswerMeta)
     : null);
+  const reasoning = useAuiState((s) => s.message.content.flatMap((part) => part.type === "reasoning" ? [part.text] : []).join("\n\n"));
+  const cancelled = useAuiState((s) => s.message.status?.type === "incomplete" && s.message.status.reason === "cancelled");
+  const streamError = useAuiState((s) => s.message.status?.type === "incomplete" && s.message.status.reason === "error");
+  const { stopped, durationMs } = answerEnd(custom, cancelled);
   const running = state !== null;
   const [now, setNow] = useState(() => Date.now());
+  // Hanya diketahui kalau jawaban ini berjalan di layar ini; setelah dimuat ulang tidak ada.
+  const [endedAt, setEndedAt] = useState<number>();
+  const [open, setOpen] = useState(false);
 
   useEffect(() => {
     if (!running) return;
     const t = window.setInterval(() => setNow(Date.now()), 1000);
-    return () => window.clearInterval(t);
+    return () => {
+      window.clearInterval(t);
+      setEndedAt(Date.now());
+    };
   }, [running]);
 
-  if (state === "tired") {
-    return (
-      <div className="working compaction-status" role="status">
-        <Mascot className="working-mascot" asset={state} placement="compaction" />
-        Merangkum obrolan sejauh ini…
-      </div>
-    );
-  }
-  if (state) {
-    const elapsed = custom?.startedAt ? now - custom.startedAt : 0;
-    return (
-      <div className="working">
-        <Mascot className="working-mascot" asset={state} />
-        <span>
-          <span role="status">{WORKING_LABELS[state]}</span>
-          <span aria-hidden="true"> · {formatSeconds(elapsed)}</span>
-        </span>
-      </div>
-    );
-  }
-  if (custom?.durationMs && !custom.partial) {
-    return <div className="worked">Selesai dalam {formatSeconds(custom.durationMs)}</div>;
-  }
-  return null;
+  const until = running ? now : endedAt;
+  return (
+    <WorkLine
+      state={state}
+      stopped={stopped}
+      errored={!stopped && (streamError || custom?.partial === true)}
+      elapsedMs={custom?.startedAt && until ? until - custom.startedAt : 0}
+      durationMs={durationMs}
+      steps={custom?.steps ?? []}
+      reasoning={reasoning}
+      open={open}
+      onToggle={() => setOpen((o) => !o)}
+    />
+  );
 }
 
 /** ID pesan di server, dipasang sebagai `data-server-id` supaya pesan bisa dicari
@@ -206,34 +185,6 @@ function UserMessage() {
         )}
       </div>
     </MessagePrimitive.Root>
-  );
-}
-
-/** Langkah tool di atas jawaban, misalnya "Membuat file Excel…". */
-function Steps() {
-  const steps = useAuiState((s) => (s.message.metadata?.custom as AnswerMeta | undefined)?.steps);
-  const running = useAuiState((s) => s.message.status?.type === "running");
-  if (!steps?.length) return null;
-  return (
-    <ul className="steps">
-      {steps.map((step) => {
-        // Spinner hanya selama jawaban berjalan; langkah yang tertinggal tanpa hasil dianggap gagal.
-        const failed = step.done ? step.failed : !running;
-        const state = failed ? "failed" : step.done ? "done" : undefined;
-        return (
-          <li key={step.id} className={state}>
-            {failed ? (
-              <WarningCircleIcon size={16} weight="fill" />
-            ) : step.done ? (
-              <CheckCircleIcon size={16} weight="fill" />
-            ) : (
-              <SpinnerGapIcon size={16} className="spin" />
-            )}
-            <span>{step.label}</span>
-          </li>
-        );
-      })}
-    </ul>
   );
 }
 
@@ -267,11 +218,12 @@ function FileCards() {
               {kindLabel(f.kind)} · {formatSize(f.size)}
             </span>
           </div>
-          <button type="button" className="text-btn" onClick={() => openPreview({ type: "file", file: f })}>
-            <EyeIcon size={16} /> Preview
+          <button type="button" className="text-btn" aria-label={`Preview ${f.name}`} title="Preview"
+            onClick={() => openPreview({ type: "file", file: f })}>
+            <EyeIcon size={16} /> <span className="file-card-label">Preview</span>
           </button>
-          <a className="text-btn" href={`/api/files/${f.id}`} download>
-            <DownloadSimpleIcon size={16} /> Unduh
+          <a className="text-btn" href={`/api/files/${f.id}`} download aria-label={`Unduh ${f.name}`} title="Unduh">
+            <DownloadSimpleIcon size={16} /> <span className="file-card-label">Unduh</span>
           </a>
         </div>
       ))}
@@ -328,10 +280,9 @@ function AssistantMessage() {
   const thumbnail = thumbnailSource(sources);
   return (
     <MessagePrimitive.Root className="row row-assistant" data-server-id={serverId}>
-      <WorkingTime />
-      <Steps />
+      <Work />
       {thumbnail && <PageThumbnail key={`${thumbnail.doc_id}:${thumbnail.page}`} source={thumbnail} onOpen={(source) => open({ type: "source", source })} />}
-      <MessagePrimitive.Parts components={{ Text: MarkdownText, Reasoning }} />
+      <MessagePrimitive.Parts components={ANSWER_PARTS} />
       {sources && <ScanNotice sources={sources} />}
       <AnswerImages />
       <FileCards />
@@ -348,7 +299,9 @@ function AssistantMessage() {
             <CopyIcon size={16} />
           </AuiIf>
         </ActionBarPrimitive.Copy>
-        <Feedback />
+        <Feedback>
+          {sources && <SourceList sources={sources} onOpen={(source) => open(sourceTarget(source))} />}
+        </Feedback>
       </ActionBarPrimitive.Root>
     </MessagePrimitive.Root>
   );

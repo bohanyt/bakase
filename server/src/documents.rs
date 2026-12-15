@@ -793,11 +793,13 @@ pub async fn search_route(
     if query.is_empty() {
         return Ok(Json(serde_json::json!({ "hits": [] })));
     }
+    // Seperti chat tanpa filter: sumber rujukan (docs-bc) tidak ikut palet.
+    let sources = crate::config::searched_sources(&state.sources, None);
     let text_hits = search(
         index.clone(),
         &state.db,
         &user,
-        &state.sources,
+        &sources,
         query.clone(),
         20,
         20,
@@ -902,12 +904,37 @@ pub async fn chunk(
         .map_err(ApiError::from)?
         .filter(|h| h.doc_id == doc_id && document.matches_entry(h.text.is_empty()))
         .ok_or_else(changed)?;
+    let tautan = learn_link(&state.sources, &document).await;
+    let rujukan = is_reference(&state.sources, &document);
     Ok(Json(serde_json::json!({
         "chunk_id": chunk_id,
         "page": hit.page,
         "text": hit.text,
         "document": document,
+        "tautan": tautan,
+        "rujukan": rujukan,
     })))
+}
+
+/// Dokumen dari sumber rujukan: pratinjau menampilkan catatan lisensi CC BY walau tautan
+/// Learn-nya tidak ada.
+fn is_reference(sources: &[SourceConfig], document: &DocumentRow) -> bool {
+    sources
+        .iter()
+        .any(|s| s.rujukan && s.name == document.source)
+}
+
+/// Halaman Microsoft Learn untuk dokumen dari sumber rujukan `docs-bc`: tautan sitasi dan
+/// atribusi CC BY. Sumber lain tidak pernah mendapat tautan.
+async fn learn_link(sources: &[SourceConfig], document: &DocumentRow) -> Option<String> {
+    let source = sources
+        .iter()
+        .find(|s| s.rujukan && s.name == document.source && document.kind == "md")?;
+    let (root, rel) = (source.path.clone(), document.rel_path.clone());
+    tokio::task::spawn_blocking(move || crate::docs_bc::learn_link(&root, &rel))
+        .await
+        .ok()
+        .flatten()
 }
 
 /// `POST /api/documents/list`: daftar dokumen untuk halaman Sumber Data. POST supaya kata
@@ -993,8 +1020,12 @@ pub async fn document_chunks(
             text: hit.text,
         })
         .collect();
+    let tautan = learn_link(&state.sources, &document).await;
+    let rujukan = is_reference(&state.sources, &document);
     Ok(Json(serde_json::json!({
         "document": document,
+        "tautan": tautan,
+        "rujukan": rujukan,
         "total": total,
         "from": from,
         "limit": PREVIEW_CHUNKS,

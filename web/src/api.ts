@@ -6,9 +6,14 @@ export type User = {
   name: string;
   department: string | null;
   departments?: string[];
+  /** Grant Big Five dari impor ARCHIVE untuk sesi ini. Bukan departemen. */
+  big_five: boolean;
   role: "user" | "admin";
   microsoft_secret_days?: number;
 };
+
+/** Nama akses per orang dari ARCHIVE, ditampilkan terpisah dari departemen. */
+export const ARCHIVE_ACCESS = "Big Five";
 
 export function departmentList(departments: string[] | undefined, legacy: string | null): string[] {
   return departments ?? (legacy ? [legacy] : []);
@@ -37,6 +42,8 @@ export type MyFile = {
   conversation_title: string;
   /** Lampiran dari user; selain itu dibuat Bakase. */
   upload: boolean;
+  /** Diupload langsung dari File Saya, bukan dari chat. */
+  langsung: boolean;
 };
 
 /** Satu kartu di halaman Aplikasi (`GET /api/apps`). */
@@ -104,7 +111,19 @@ export async function api<T>(
   return (await res.json()) as T;
 }
 
-/** Pesan error dari server (`{ "message": ... }`), atau kodenya kalau jawabannya bukan JSON. */
+/** Kalimat untuk pengguna saat server tidak mengirim pesan sendiri, misalnya halaman galat
+ * proxy saat slot dimulai ulang. Kodenya tetap disebut untuk dilaporkan ke IT. */
+export function statusMessage(status: number): string {
+  if (status === 413) return "File terlalu besar.";
+  if (status === 429) return "Terlalu banyak permintaan. Coba lagi sebentar lagi.";
+  if (status === 502 || status === 503 || status === 504) {
+    return "Bakase sedang dimulai ulang atau sibuk. Coba lagi sebentar lagi.";
+  }
+  if (status >= 500) return `Ada galat di Bakase (kode ${status}). Coba lagi; kalau berulang, hubungi IT.`;
+  return `Permintaan gagal (kode ${status}). Coba lagi.`;
+}
+
+/** Pesan error dari server (`{ "message": ... }`), atau kalimat dari kodenya kalau jawabannya bukan JSON. */
 export async function errorMessage(res: Response): Promise<string> {
   try {
     const data = await res.json();
@@ -112,7 +131,7 @@ export async function errorMessage(res: Response): Promise<string> {
   } catch {
     /* jawaban bukan JSON */
   }
-  return `Server menjawab ${realStatus(res.status, res.headers.get("X-app-Status"))}.`;
+  return statusMessage(realStatus(res.status, res.headers.get("X-app-Status")));
 }
 
 /** Satu event dari stream jawaban: nama dari baris `event:` dan isi JSON dari baris `data:`,
@@ -197,8 +216,7 @@ export function uploadBlob<T>(
         resolve(data as T);
         return;
       }
-      const fallback = status === 413 ? "File terlalu besar." : `Server menjawab ${status}.`;
-      reject(new ApiError(status, typeof data?.message === "string" ? data.message : fallback));
+      reject(new ApiError(status, typeof data?.message === "string" ? data.message : statusMessage(status)));
     };
     xhr.onerror = () => reject(new ApiError(0, "Gagal mengunggah. Periksa koneksi lalu coba lagi."));
     xhr.onabort = () => reject(uploadCancelled());

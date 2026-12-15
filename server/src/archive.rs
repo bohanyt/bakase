@@ -59,6 +59,10 @@ pub(crate) async fn conversation(
         .db
         .call(move |c| {
             let tx = c.transaction_with_behavior(Immediate)?;
+            // Penampung upload langsung bukan chat; menghapusnya akan mengosongkan File Saya.
+            if crate::perpustakaan::penampung_milik(&tx, &id, user.id)? {
+                return Ok(false);
+            }
             let (archived, _) = archive_conversations(&tx, user.id, Some(&id))?;
             tx.commit()?;
             Ok(archived != 0)

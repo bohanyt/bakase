@@ -1184,7 +1184,7 @@
       }
 
       // Tahap 3: dokumen di rentang (PDF, Office, dan sejenisnya) diambil satu per satu. Yang
-      // dilewati atau gagal dihitung per alasan, tanpa nama file, untuk laporan ke hub.
+      // dilewati atau gagal dihitung per alasan, tanpa nama file, untuk laporan ke server.
       const aturan = aturanDokumen(k);
       const dokumenGagal = {};
       const catatGagal = (kode) => {

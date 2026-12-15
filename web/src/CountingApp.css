@@ -1,114 +1,303 @@
-.counting-form,
-.counting-warehouses {
-  display: grid;
-  gap: 12px;
+/* Counting app: tiga langkah (pilih file, pengaturan, hasil), satu langkah per layar. Ukuran huruf
+   12, 13, 15, 20 px (0.8, 0.87, 1, 1.33 rem); radius 6, 10, 14. */
+.counting-crumb {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  margin-top: 4px;
+  color: var(--quiet);
+  font-size: var(--fs-13);
 }
 
-.counting-form > button {
-  justify-self: start;
-}
-
-.counting-inputs,
-.counting-totals {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(min(100%, 210px), 1fr));
-  gap: 12px;
-}
-
-.counting-field {
-  display: grid;
-  align-content: start;
-  gap: 6px;
-  min-width: 0;
-  font-size: 0.87rem;
-}
-
-.counting-field input,
-.counting-field select {
-  box-sizing: border-box;
-  min-width: 0;
-  width: 100%;
-  padding: 6px 8px;
-  border: 1px solid var(--line);
-  border-radius: 8px;
-  background: var(--bg);
+.counting-crumb:not(:disabled):hover {
   color: var(--fg);
-  font: inherit;
+  text-decoration: underline;
+  text-underline-offset: 3px;
 }
 
-.counting-settings,
-.counting-mapping {
-  min-width: 0;
-  margin: 0;
-  padding: 10px;
-  border: 1px solid var(--line);
-  border-radius: 10px;
+/* Di panel extension judul ada di kepala panel; yang di halaman tetap dibaca pembaca layar. */
+.counting-di-panel > h2 {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
 }
 
-.counting-settings {
-  display: grid;
-  gap: 12px;
+.counting-langkah {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 10px;
+  margin: 12px 0 18px;
+  padding: 0;
+  list-style: none;
+  color: var(--quiet);
+  font-size: var(--fs-13);
 }
 
-.counting-settings legend,
-.counting-mapping legend {
-  font-size: 0.87rem;
+/* Fokus dipindah ke sini oleh skrip saat layar berganti; bukan kontrol, jadi tanpa cincin fokus. */
+.counting-langkah:focus {
+  outline: none;
+}
+
+.counting-langkah li {
+  display: inline-flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.counting-langkah li + li::before {
+  content: "";
+  width: 28px;
+  height: 1px;
+  margin-right: 3px;
+  background: var(--composer-line);
+}
+
+.counting-nomor {
+  display: inline-grid;
+  place-items: center;
+  width: 20px;
+  height: 20px;
+  border: 1px solid var(--composer-line);
+  border-radius: 50%;
+  font-size: var(--fs-12);
+  font-variant-numeric: tabular-nums;
+}
+
+.counting-langkah .aktif {
+  color: var(--fg);
   font-weight: 600;
 }
 
-.counting-steps,
-.counting-downloads {
+.counting-langkah :is(.aktif, .selesai) .counting-nomor {
+  border-color: var(--fg);
+  background: var(--fg);
+  color: var(--bg);
+}
+
+/* Langkah 1: zona unggah dan daftar file, pola File Saya. */
+.counting-drop {
   display: flex;
   flex-wrap: wrap;
-  gap: 8px 16px;
-}
-
-.counting-steps label {
-  display: inline-flex;
   align-items: center;
-  gap: 6px;
-  font-size: 0.87rem;
+  gap: 10px 14px;
+  width: 100%;
+  padding: 14px 16px;
+  border: 1px dashed var(--composer-line);
+  border-radius: var(--radius-14);
+  color: var(--muted);
+  text-align: left;
 }
 
-.counting-order select {
-  padding: 4px 8px;
-  border: 1px solid var(--line);
-  border-radius: 8px;
+.counting-drop:not(:disabled):hover,
+.counting-drop.seret {
+  border-color: var(--muted);
+  background: var(--side);
+}
+
+.counting-drop-teks {
+  flex: 1 1 220px;
+  min-width: 0;
+}
+
+.counting-drop strong {
+  color: var(--fg);
+  font-weight: 600;
+}
+
+.counting-drop small {
+  display: block;
+  color: var(--quiet);
+  font-size: var(--fs-12);
+}
+
+.counting-drop .files-upload {
+  flex: none;
   background: var(--bg);
   color: var(--fg);
-  font: inherit;
 }
 
-.counting-order select:disabled {
+.counting-files {
+  margin-top: 22px;
+}
+
+.counting-aksi {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px 12px;
+  margin-top: 16px;
+}
+
+.counting-layar > .form-error {
+  margin: 14px 0 0;
+}
+
+.counting-status {
+  color: var(--quiet);
+  font-size: var(--fs-13);
+}
+
+.counting-status progress {
+  margin-top: 4px;
+}
+
+/* Langkah 2: ringkasan file, periode, tabel tujuan, dan pilihan dengan keterangan menempel. */
+.counting-ringkas .laporan-meta {
+  color: var(--quiet);
+}
+
+.counting-ok {
+  margin-right: 6px;
+  color: var(--ok);
+  vertical-align: -3px;
+}
+
+.counting-ringkas .counting-tabel {
+  margin-top: 8px;
+}
+
+.counting-settings {
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.counting-label {
+  display: block;
+  margin: 18px 0 6px;
+  color: var(--fg);
+  font-size: var(--fs-13);
+  font-weight: 600;
+  text-align: left;
+}
+
+.counting-settings :is(input:not([type="checkbox"]), select) {
+  box-sizing: border-box;
+  min-width: 0;
+  height: 32px;
+  padding: 0 8px;
+  border: 1px solid var(--composer-line);
+  border-radius: var(--radius-6);
+  background: var(--bg);
+  color: var(--fg);
+  font-size: var(--fs-13);
+}
+
+.counting-periode {
+  width: 200px;
+  max-width: 100%;
+}
+
+caption.counting-label {
+  display: table-caption;
+  caption-side: top;
+}
+
+.counting-tujuan input {
+  width: 100%;
+  max-width: 220px;
+}
+
+.counting-pilihan {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 12px;
+  padding: 5px 0;
+  font-size: var(--fs-13);
+}
+
+.counting-pilihan > label {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.counting-pilihan input[type="checkbox"] {
+  flex: none;
+  width: 16px;
+  height: 16px;
+  margin: 0;
+  accent-color: var(--fg);
+}
+
+.counting-pilihan select:disabled {
   opacity: 0.6;
 }
 
-.counting-steps .laporan-meta {
+.counting-ket {
   flex-basis: 100%;
+  margin: 0 0 0 26px;
+  color: var(--quiet);
+  font-size: var(--fs-12);
+  line-height: 1.45;
 }
 
-.counting-result {
-  padding-top: 14px;
-  border-top: 1px solid var(--line);
+/* Tabel bergaris mendatar dengan angka sejajar: tujuan, tabel dikenali, grup, dan kesalahan. */
+.counting-tabel {
+  font-size: var(--fs-13);
+  font-variant-numeric: tabular-nums;
 }
 
+.counting-tabel :is(th, td) {
+  padding: 6px 16px 6px 0;
+  overflow-wrap: anywhere;
+}
+
+.counting-tabel :is(th, td):last-child {
+  padding-right: 0;
+}
+
+.counting-tabel th {
+  font-size: var(--fs-13);
+}
+
+.counting-tabel .angka {
+  text-align: right;
+  white-space: nowrap;
+}
+
+.counting-tabel small {
+  display: block;
+  color: var(--quiet);
+  font-size: var(--fs-12);
+}
+
+.counting-tabel .counting-sempit {
+  display: none;
+}
+
+/* Langkah 3: judul, satu baris angka, catatan batch, lalu tab rincian. */
 .counting-result-head {
   display: flex;
   flex-wrap: wrap;
+  align-items: center;
   justify-content: space-between;
-  gap: 8px;
+  gap: 8px 16px;
 }
 
 .counting-app .counting-result-head h3 {
   display: flex;
   align-items: center;
-  gap: 7px;
+  gap: 8px;
   margin: 0;
-  font-size: 1.45rem;
+  font-size: var(--fs-20);
+  font-weight: 600;
 }
 
-.counting-equal svg { color: light-dark(#217647, #75d7a5); }
-.counting-different svg { color: light-dark(#9f4b12, #ffba7a); }
+.counting-equal svg { color: var(--ok); }
+.counting-different svg { color: var(--warn); }
+
+.counting-downloads {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
+}
 
 .counting-download {
   display: inline-flex;
@@ -116,31 +305,108 @@
   gap: 6px;
 }
 
-.counting-totals {
-  grid-template-columns: repeat(auto-fit, minmax(min(100%, 136px), 1fr));
+.counting-angka {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 40px;
   margin: 12px 0;
+  padding: 12px 8px;
+  border-block: 1px solid var(--line);
+  font-variant-numeric: tabular-nums;
 }
 
-.counting-totals > div {
-  padding: 9px 11px;
-  border-radius: 8px;
-  background: var(--side);
-  overflow-wrap: anywhere;
+.counting-angka dt {
+  color: var(--quiet);
+  font-size: var(--fs-12);
 }
 
-.counting-totals dt {
-  color: var(--muted);
-  font-size: 0.82rem;
-}
-
-.counting-totals dd {
-  margin: 3px 0 0;
-  font-size: 1.15rem;
+.counting-angka dd {
+  margin: 0;
+  font-size: var(--fs-20);
   font-weight: 600;
 }
 
-.counting-app .laporan-tutorial ul {
-  margin: 6px 0 0;
-  padding-left: 20px;
-  overflow-wrap: anywhere;
+.counting-catatan {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin: 0 0 4px;
+  padding: 9px 12px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius-10);
+  color: var(--muted);
+  font-size: var(--fs-13);
+}
+
+.counting-catatan svg {
+  flex: none;
+  margin-top: 2px;
+  color: var(--warn);
+}
+
+.counting-catatan strong {
+  color: var(--fg);
+}
+
+.counting-tabs {
+  margin: 16px 0 4px;
+}
+
+/* Catatan site dan tautan lanjutan, tepat di bawah baris angka. */
+.counting-info {
+  margin: -4px 0 12px;
+  color: var(--quiet);
+  font-size: var(--fs-13);
+}
+
+.counting-galat {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin: 0 0 10px;
+  font-size: var(--fs-13);
+}
+
+.counting-galat svg {
+  flex: none;
+  margin-top: 2px;
+}
+
+/* Layar sempit (HP, panel Edge): angka jadi daftar dua kolom, kolom kedua tabel pindah ke bawah judul baris. */
+@container (max-width: 520px) {
+  .counting-langkah li + li::before {
+    width: 14px;
+  }
+
+  .counting-tabel .counting-lebar {
+    display: none;
+  }
+
+  .counting-tabel .counting-sempit {
+    display: block;
+  }
+
+  .counting-angka {
+    display: block;
+    padding: 0;
+    border-bottom: 0;
+  }
+
+  .counting-angka > div {
+    display: flex;
+    justify-content: space-between;
+    align-items: baseline;
+    gap: 12px;
+    padding: 6px 0;
+    border-bottom: 1px solid var(--line);
+  }
+
+  .counting-angka dt {
+    color: var(--fg);
+    font-size: var(--fs-13);
+  }
+
+  .counting-angka dd {
+    font-size: var(--fs-13);
+  }
 }

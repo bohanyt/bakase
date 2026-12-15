@@ -76,9 +76,11 @@ async fn label_scan_resumes_handles_http_retry_and_keeps_archive_text_and_access
                     email: String::new(),
                     name: String::new(),
                     departments: vec![dept.into()],
+                    big_five: false,
                     role: acl::Role::User,
                 },
                 session: None,
+                bc_page: None,
             }),
         };
         async move {

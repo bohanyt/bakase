@@ -203,6 +203,7 @@ impl Db {
             rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY,
         )?;
         conn.busy_timeout(std::time::Duration::from_secs(10))?;
+        crate::perpustakaan::daftarkan_fungsi(&conn)?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
         })
@@ -223,6 +224,7 @@ impl Db {
     fn init(mut conn: Connection) -> Result<Self> {
         // `ingest` menulis dari proses lain saat server jalan.
         conn.busy_timeout(std::time::Duration::from_secs(10))?;
+        crate::perpustakaan::daftarkan_fungsi(&conn)?;
         enable_wal(&conn)?;
         // Migrasi yang membangun ulang tabel butuh foreign key mati: kalau aktif,
         // DROP TABLE ikut menjalankan ON DELETE di tabel lain. Pragma ini tidak
@@ -241,10 +243,15 @@ impl Db {
         tx.execute_batch(crate::archive::SCHEMA)?;
         Self::preserve_user_ids(&tx)?;
         crate::access::init(&tx)?;
+        let relabeled = crate::access::migrate_old_labels(&tx)?;
+        if relabeled > 0 {
+            tracing::info!("label akses lama diganti di {relabeled} akun");
+        }
         tx.execute_batch(crate::microsoft::SCHEMA)?;
         tx.execute_batch(crate::microsoft::ADDRESS_SCHEMA)?;
         tx.execute_batch(crate::turn_trace::SCHEMA)?;
         crate::laporan::aplikasi::siapkan_db(&tx)?;
+        tx.execute_batch(crate::info_update::SCHEMA)?;
         let broken: i64 =
             tx.query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |r| {
                 r.get(0)
@@ -338,8 +345,8 @@ impl Db {
                 tx.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {column} {kind};"))?;
             }
         }
-        // Jawaban yang berhenti sebelum selesai, dan kunci giliran supaya kiriman ulang tidak
-        // dobel. Binary lama mengabaikan kedua kolom ini.
+        // Jawaban yang berhenti sebelum selesai (`conversations::Ending`), dan kunci giliran supaya
+        // kiriman ulang tidak dobel. Binary lama mengabaikan kedua kolom ini.
         for (column, declaration) in [
             ("partial", "INTEGER NOT NULL DEFAULT 0"),
             ("turn_key", "TEXT"),
@@ -362,6 +369,7 @@ impl Db {
         // Kuota unggah dan File Saya mencari file per user, terbaru dulu. Hanya menambah index,
         // jadi slot lama tetap bisa membuka database ini.
         tx.execute_batch("CREATE INDEX IF NOT EXISTS files_user ON files(user_id, created_at);")?;
+        crate::perpustakaan::siapkan(&tx)?;
         tx.commit()?;
         conn.pragma_update(None, "foreign_keys", true)?;
         Ok(Self {
@@ -431,6 +439,7 @@ impl Db {
             rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
         )?;
         conn.busy_timeout(std::time::Duration::from_secs(10))?;
+        crate::perpustakaan::daftarkan_fungsi(&conn)?;
         Self::schema_version(&conn)?;
         conn.pragma_update(None, "foreign_keys", true)?;
         conn.set_transaction_behavior(rusqlite::TransactionBehavior::Immediate);
@@ -453,12 +462,35 @@ impl Db {
     }
 
     /// Untuk kode yang sudah berjalan di luar worker async.
+    ///
+    /// Kalau closure sebelumnya panic, mutex poisoned. Koneksinya tetap dipakai: `Transaction`
+    /// rusqlite sudah rollback saat di-drop ketika panic, dan transaksi yang masih terbuka
+    /// dibatalkan di sini. Tanpa ini satu panic membuat semua akses DB gagal sampai restart.
     pub fn call_blocking<T>(&self, f: impl FnOnce(&mut Connection) -> Result<T>) -> Result<T> {
-        let mut guard = self
-            .conn
-            .lock()
-            .map_err(|_| anyhow::anyhow!("koneksi database rusak"))?;
+        let mut guard = self.conn.lock().unwrap_or_else(|poisoned| {
+            let mut guard = poisoned.into_inner();
+            if !guard.is_autocommit() {
+                let _ = guard.execute_batch("ROLLBACK");
+            }
+            // Pembatas waktu pencarian File Saya bisa tertinggal kalau panic terjadi saat terpasang.
+            let _ = guard.progress_handler(0, None::<fn() -> bool>);
+            self.conn.clear_poison();
+            tracing::warn!("koneksi database dipulihkan setelah panic");
+            guard
+        });
         f(&mut guard)
+    }
+
+    /// Meniru closure DB yang panic, untuk menguji jalur koneksi rusak.
+    #[cfg(test)]
+    pub(crate) fn racuni(&self) {
+        let db = self.clone();
+        let hasil = std::thread::spawn(move || {
+            let _guard = db.conn.lock().unwrap();
+            panic!("uji koneksi rusak");
+        })
+        .join();
+        assert!(hasil.is_err());
     }
 
     pub async fn call<T, F>(&self, f: F) -> Result<T>
@@ -476,6 +508,7 @@ impl Db {
             rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE,
         )?;
         conn.busy_timeout(std::time::Duration::from_millis(200))?;
+        crate::perpustakaan::daftarkan_fungsi(&conn)?;
         conn.pragma_update(None, "foreign_keys", true)?;
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
@@ -522,6 +555,39 @@ pub fn now() -> i64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn koneksi_pulih_setelah_closure_panic_dan_transaksinya_batal() {
+        let db = Db::open_in_memory().unwrap();
+        db.call_blocking(|c| Ok(c.execute_batch("CREATE TABLE uji (x INTEGER)")?))
+            .unwrap();
+        let hitung = |db: &Db| {
+            db.call_blocking(|c| {
+                Ok(c.query_row("SELECT count(*) FROM uji", [], |r| r.get::<_, i64>(0))?)
+            })
+        };
+        // Panic di dalam Transaction rusqlite dan di dalam BEGIN manual.
+        for manual in [false, true] {
+            let panik = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                db.call_blocking::<()>(|c| {
+                    if manual {
+                        c.execute_batch("BEGIN; INSERT INTO uji VALUES (1)")?;
+                    } else {
+                        let tx = c.transaction()?;
+                        tx.execute("INSERT INTO uji VALUES (1)", [])?;
+                    }
+                    panic!("uji panic di tengah transaksi");
+                })
+            }));
+            assert!(panik.is_err());
+            assert_eq!(hitung(&db).unwrap(), 0, "manual = {manual}");
+        }
+        db.racuni();
+        assert_eq!(hitung(&db).unwrap(), 0);
+        db.call_blocking(|c| Ok(c.execute("INSERT INTO uji VALUES (2)", [])?))
+            .unwrap();
+        assert_eq!(hitung(&db).unwrap(), 1);
+    }
 
     #[test]
     fn two_slots_can_open_the_same_fresh_database() {
@@ -756,6 +822,95 @@ mod tests {
     }
 
     #[test]
+    fn startup_turns_old_counting_and_big_five_labels_into_real_departments() -> Result<()> {
+        let dir = std::env::temp_dir().join(format!("app-db-label-{}", rand::random::<u64>()));
+        let seed = Db::open(&dir)?;
+        seed.call_blocking(|c| {
+            c.execute_batch(
+                "INSERT INTO users (id,email,name,password_hash,status,department,requested_department,created_at) VALUES
+                    (1,'satu@example.test','A','','active','Counting app',NULL,0),
+                    (2,'dua@example.test','B','','active','counting app',NULL,0),
+                    (3,'tiga@example.test','C','','active','Big Five',NULL,0),
+                    (4,'empat@example.test','D','','active','IT',NULL,0),
+                    (5,'lima@example.test','E','','pending',NULL,'Counting app',0);
+                 INSERT INTO user_departments VALUES (1,'Review'), (2,'PPIC'), (3,'Operasional'), (4,'Review');
+                 INSERT INTO sessions (token_hash,user_id,created_at,expires_at)
+                    VALUES ('satu',1,0,100), ('empat',4,0,100);",
+            )?;
+            Ok(())
+        })?;
+        drop(seed);
+
+        let read = |db: &Db, id: i64| {
+            db.call_blocking(move |c| {
+                Ok(c.query_row(
+                    "SELECT departments, department, requested_department,
+                            (SELECT count(*) FROM sessions WHERE user_id = u.id)
+                     FROM users_with_access u WHERE id = ?1",
+                    [id],
+                    |r| {
+                        Ok((
+                            crate::access::from_row(r, 0)?,
+                            r.get::<_, Option<String>>(1)?,
+                            r.get::<_, Option<String>>(2)?,
+                            r.get::<_, i64>(3)?,
+                        ))
+                    },
+                )?)
+            })
+            .unwrap()
+        };
+        fn strings(names: &[&str]) -> Vec<String> {
+            names.iter().map(|d| d.to_string()).collect()
+        }
+        let migrated = Db::open(&dir)?;
+        assert_eq!(
+            read(&migrated, 1),
+            (strings(&["PPIC", "Review"]), Some("PPIC".into()), None, 0)
+        );
+        assert_eq!(
+            read(&migrated, 2),
+            (strings(&["PPIC"]), Some("PPIC".into()), None, 0)
+        );
+        assert_eq!(
+            read(&migrated, 3),
+            (
+                strings(&["Operasional"]),
+                Some("Operasional".into()),
+                None,
+                0
+            )
+        );
+        assert_eq!(
+            read(&migrated, 4),
+            (strings(&["IT", "Review"]), Some("IT".into()), None, 1)
+        );
+        assert_eq!(read(&migrated, 5), (vec![], None, Some("PPIC".into()), 0));
+
+        // Startup berikutnya tidak mengubah apa pun dan tidak mengeluarkan user lagi.
+        migrated.call_blocking(|c| {
+            c.execute(
+                "INSERT INTO sessions (token_hash,user_id,created_at,expires_at) VALUES ('baru',1,0,100)",
+                [],
+            )?;
+            Ok(())
+        })?;
+        drop(migrated);
+        let again = Db::open(&dir)?;
+        assert_eq!(
+            read(&again, 1),
+            (strings(&["PPIC", "Review"]), Some("PPIC".into()), None, 1)
+        );
+        assert_eq!(
+            read(&again, 4),
+            (strings(&["IT", "Review"]), Some("IT".into()), None, 1)
+        );
+        drop(again);
+        std::fs::remove_dir_all(dir)?;
+        Ok(())
+    }
+
+    #[test]
     fn deferred_migration_cannot_upgrade_a_stale_wal_snapshot() {
         let dir = std::env::temp_dir().join(format!("app-db-deferred-{}", rand::random::<u64>()));
         let db = Db::open(&dir).unwrap();
@@ -786,7 +941,7 @@ mod tests {
         }
         conn.execute_batch(
             "INSERT INTO users (id, email, name, password_hash, created_at) VALUES (1, 'a@example.com', 'A', 'x', 0);
-             INSERT INTO conversations VALUES ('c1', 1, 'judul', 0, 0);
+             INSERT INTO conversations (id, user_id, title, created_at, updated_at) VALUES ('c1', 1, 'judul', 0, 0);
              INSERT INTO messages (id, conversation_id, role, content, created_at) VALUES
                  (1, 'c1', 'user', 'tanya', 0), (2, 'c1', 'assistant', 'jawab', 0);
              INSERT INTO feedback (message_id, user_id, rating, created_at) VALUES (2, 1, 'up', 0);
@@ -873,6 +1028,7 @@ mod tests {
             email: String::new(),
             name: String::new(),
             departments: vec![],
+            big_five: false,
             role: crate::acl::Role::User,
         };
         assert!(file("lama").readable(&user, &[]));
@@ -983,7 +1139,7 @@ mod tests {
             "hapus percakapan melepas feedback, bukan menghapusnya"
         );
         conn.execute_batch(
-            "INSERT INTO conversations VALUES ('c2', 1, 'baru', 0, 0);
+            "INSERT INTO conversations (id, user_id, title, created_at, updated_at) VALUES ('c2', 1, 'baru', 0, 0);
              INSERT INTO messages (conversation_id, role, content, created_at) VALUES ('c2', 'user', 'lagi', 0);",
         )
         .unwrap();

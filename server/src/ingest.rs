@@ -6,6 +6,7 @@
 use crate::config::{Config, SourceConfig};
 use crate::db::{self, Db};
 use crate::docdate;
+use crate::info_update;
 use crate::llm::Llm;
 use crate::scan;
 use crate::search::{self, DocIndex, INDEX_TABLE, INDEX_VERSION, NewChunk};
@@ -702,6 +703,8 @@ struct Existing {
     templat: bool,
     /// Lapisan teks PDF terbaca saat baris ini terakhir dibaca.
     native_text: bool,
+    /// Sidik isi file (`salinan::sidik_isi`) untuk isi yang terakhir diindeks, kalau ada.
+    sidik: Option<String>,
 }
 
 async fn load_existing(
@@ -714,10 +717,11 @@ async fn load_existing(
             (
                 "sidecar",
                 "date_version, date_indexed_at, indexed_at, doc_date IS NOT NULL, templat,
-                 sidik_teks IS NOT NULL AND sidik_teks_at IS indexed_at",
+                 sidik_teks IS NOT NULL AND sidik_teks_at IS indexed_at,
+                 CASE WHEN sidik_indexed_at IS indexed_at THEN sidik_isi END",
             )
         } else {
-            ("0", "0, NULL, 0, 0, 0, 0")
+            ("0", "0, NULL, 0, 0, 0, 0, NULL")
         };
         let mut stmt = c.prepare(&format!(
             "SELECT id, source, rel_path, size, mtime, visibility, root, version, status, chunks, pages, {sidecar}, {dated} FROM {table}",
@@ -742,6 +746,7 @@ async fn load_existing(
                     dated: r.get(15)?,
                     templat: r.get::<_, i64>(16)? != 0,
                     native_text: r.get(17)?,
+                    sidik: r.get(18)?,
                 },
             ))
         })?;
@@ -766,6 +771,9 @@ struct Job<'a> {
     uploaded: Option<time::Date>,
     /// PDF formulir: teks ARCHIVE atau model dipakai kalau lebih lengkap dari teks aslinya.
     templat: bool,
+    /// Info Update: sidik isi file yang sudah ada dan waktu ubahnya berbeda, untuk dibandingkan
+    /// dengan sidik isinya sekarang.
+    sidik_lama: Option<String>,
 }
 
 struct RowUpdate {
@@ -1037,7 +1045,7 @@ impl Counts {
     }
 }
 
-fn thousands(n: usize) -> String {
+pub(crate) fn thousands(n: usize) -> String {
     let digits = n.to_string();
     let mut out = String::new();
     for (i, c) in digits.chars().enumerate() {
@@ -1157,6 +1165,8 @@ async fn ingest_documents(cfg: &Config, rebuild: bool, vision: Option<&Llm>) -> 
     search::remove_stale_temps(&index_dir);
 
     let started = Instant::now();
+    // Info Update: satu tanggal untuk seluruh ingest ini, juga kalau melewati tengah malam.
+    let hari = info_update::hari_ini();
     let mut summary = Summary::default();
     // Folder data (database, index, lampiran chat) tidak pernah diindeks.
     let data_dir = std::fs::canonicalize(&cfg.data_dir).ok();
@@ -1186,6 +1196,24 @@ async fn ingest_documents(cfg: &Config, rebuild: bool, vision: Option<&Llm>) -> 
             continue;
         }
         let snapshot = snapshots.remove(source.name.as_str());
+        let visibility = serde_json::to_string(&source.visibility)?;
+        // Label entri Info Update sumber ini mengikuti config ingest sebelum apa pun dibaca,
+        // supaya akses yang diperketat langsung berlaku walau tidak ada yang berubah.
+        if let Err(error) = info_update::perbarui_label(&db, &source.name, &visibility).await {
+            println!(
+                "{}: label Info Update gagal diperbarui: {error:#}",
+                source.name
+            );
+        }
+        // Dihitung sebelum file pertama dicatat: ingest pertama yang terhenti lalu dilanjutkan
+        // tetap tercatat "Sumber baru" (hitungannya dijumlah di entri hari yang sama).
+        let catat = (!building).then(|| CatatInfo {
+            tanggal: hari,
+            visibility: visibility.clone(),
+            sumber_baru: !existing
+                .iter()
+                .any(|((name, _), row)| *name == source.name && row.status != status::PENDING),
+        });
         let office_hash_mismatches = snapshot.as_ref().map_or(0, |files| {
             files
                 .values()
@@ -1207,6 +1235,7 @@ async fn ingest_documents(cfg: &Config, rebuild: bool, vision: Option<&Llm>) -> 
             data_dir.as_deref(),
             snapshot.clone(),
             None,
+            catat.as_ref(),
         )
         .await?;
         // Salinan yang file aslinya hilang langsung dibaca ulang, tidak menunggu ingest
@@ -1232,6 +1261,7 @@ async fn ingest_documents(cfg: &Config, rebuild: bool, vision: Option<&Llm>) -> 
                 data_dir.as_deref(),
                 snapshot.clone(),
                 Some(&only),
+                catat.as_ref(),
             )
             .await?;
             counts = counts.then(next);
@@ -1281,6 +1311,30 @@ async fn ingest_documents(cfg: &Config, rebuild: bool, vision: Option<&Llm>) -> 
             Ok(())
         })
         .await?;
+    }
+    if !building {
+        for source in cfg
+            .sources
+            .iter()
+            .filter(|s| scanned.contains(s.name.as_str()))
+        {
+            let dihapus = existing
+                .iter()
+                .filter(|(key, row)| {
+                    key.0 == source.name && row.status != status::PENDING && was_removed(key)
+                })
+                .count();
+            let catat = CatatInfo {
+                tanggal: hari,
+                visibility: serde_json::to_string(&source.visibility)?,
+                sumber_baru: false,
+            };
+            let perubahan = info_update::Perubahan {
+                dihapus,
+                ..Default::default()
+            };
+            catat_info_update(&db, &source.name, &catat, perubahan).await;
+        }
     }
     writer.wait_merging_threads()?;
     if building {
@@ -1367,6 +1421,8 @@ async fn ingest_source(
     snapshot: Option<ArchiveSnapshot>,
     // Hanya file ini (`rel_path`) yang diproses; dipakai putaran ulang salinan.
     only: Option<&HashSet<String>>,
+    // Info Update: `None` saat index dibangun.
+    catat: Option<&CatatInfo>,
 ) -> Result<Counts> {
     let label = Label {
         visibility: serde_json::to_string(&source.visibility)?,
@@ -1515,6 +1571,13 @@ async fn ingest_source(
             office_hash_mismatch,
             uploaded,
             templat: old.is_some_and(|row| row.templat),
+            sidik_lama: old
+                .filter(|row| {
+                    catat.is_some()
+                        && row.status != status::PENDING
+                        && (row.size, row.mtime) != (size, mtime)
+                })
+                .and_then(|row| row.sidik.clone()),
         });
     }
 
@@ -1594,13 +1657,25 @@ async fn ingest_source(
         {
             extracted = read.dated_like(&extracted);
         }
-        Ok::<_, anyhow::Error>((job, ext, extracted, sidik_teks))
+        // Info Update: sidik isi sekarang, hanya untuk file lama yang sidiknya tercatat.
+        let sidik_baru = if job.sidik_lama.is_some() {
+            let (path, kind, stamp) = (job.path.clone(), ext.clone(), (job.size, job.mtime));
+            tokio::task::spawn_blocking(move || salinan::sidik_isi(&path, &kind, stamp))
+                .await
+                .ok()
+                .flatten()
+        } else {
+            None
+        };
+        Ok::<_, anyhow::Error>((job, ext, extracted, sidik_teks, sidik_baru))
     }))
     .buffer_unordered(PARALLEL);
 
     let mut pending: Vec<RowUpdate> = Vec::new();
+    // Info Update untuk file di `pending`; dicatat setelah barisnya tersimpan.
+    let mut perubahan = info_update::Perubahan::default();
     while let Some(result) = results.next().await {
-        let (job, ext, mut extracted, sidik_teks) = result?;
+        let (job, ext, mut extracted, sidik_teks, sidik_baru) = result?;
         if extracted.status == XLS_PREPARATION_FAILED {
             if let Some(old) = existing.get(&(source.name.clone(), job.rel.clone()))
                 && old.chunks > 0
@@ -1637,13 +1712,6 @@ async fn ingest_source(
                 insert_pending(db, &source.name, &job, previous_id, &title, &ext, &label).await?
             }
         };
-        index.delete_document(writer, id);
-        let years = document_years(
-            Path::new(&job.rel),
-            date.map(|d| d.date.year()),
-            job.modified,
-        );
-        let file_type = file_type(&ext);
         // Teks kosong menandai entri metadata di index. Jumlah potongan isi tetap nol.
         let metadata = (None, String::new());
         let entries = if extracted.chunks.is_empty() {
@@ -1651,6 +1719,35 @@ async fn ingest_source(
         } else {
             &extracted.chunks
         };
+        // Info Update hanya mencatat file baru dan file yang berubah isinya. Baca ulang karena
+        // versi ekstraksi, label akses, tanggal dokumen, atau --vision tidak dihitung.
+        if catat.is_some() {
+            let old = existing
+                .get(&(source.name.clone(), job.rel.clone()))
+                .filter(|row| row.status != status::PENDING);
+            match old {
+                None => perubahan.tambah_baru(&title),
+                Some(row) if (row.size, row.mtime) != (job.size, job.mtime) => {
+                    let berubah = isi_berubah(
+                        &row.status,
+                        row.sidik.as_deref(),
+                        sidik_baru.as_deref(),
+                        || content_changed(index, id, entries),
+                    )?;
+                    if berubah {
+                        perubahan.tambah_diubah(&title);
+                    }
+                }
+                Some(_) => {}
+            }
+        }
+        index.delete_document(writer, id);
+        let years = document_years(
+            Path::new(&job.rel),
+            date.map(|d| d.date.year()),
+            job.modified,
+        );
+        let file_type = file_type(&ext);
         for (n, (page, text)) in entries.iter().enumerate() {
             index.add_chunk(
                 writer,
@@ -1690,11 +1787,17 @@ async fn ingest_source(
         if pending.len() >= COMMIT_EVERY {
             writer.commit()?;
             save_rows(db, std::mem::take(&mut pending), &label).await?;
+            if let Some(catat) = catat {
+                catat_info_update(db, &source.name, catat, std::mem::take(&mut perubahan)).await;
+            }
             eprint!("\r{}: {}/{} file dibaca", source.name, counts.read, total);
         }
     }
     writer.commit()?;
     save_rows(db, pending, &label).await?;
+    if let Some(catat) = catat {
+        catat_info_update(db, &source.name, catat, perubahan).await;
+    }
     if total >= COMMIT_EVERY {
         eprintln!();
     }
@@ -1703,6 +1806,62 @@ async fn ingest_source(
     counts.marked(&jadi);
     counts.templat = templat::tandai(db, index, &source.name, seen).await?;
     Ok(counts)
+}
+
+/// Isi dokumen di index berbeda dari `entries`. ID potongan memuat sidik teksnya, dan pembaca
+/// ingest tidak dimuat ulang, jadi yang dibandingkan adalah isi sebelum ingest ini.
+fn content_changed(index: &DocIndex, id: i64, entries: &[(Option<u32>, String)]) -> Result<bool> {
+    let mut ids: Vec<String> = entries
+        .iter()
+        .enumerate()
+        .map(|(n, (_, text))| search::chunk_id(id, n, text))
+        .collect();
+    ids.sort();
+    Ok(index.chunk_ids(id)? != ids)
+}
+
+/// Isi file yang sudah ada berubah, untuk Info Update. Sidik isi dipakai lebih dulu: isi yang
+/// sama dengan waktu ubah lain (ditarik ulang dari ARCHIVE) tidak berubah. Tanpa sidik, potongan di
+/// index dibandingkan, kecuali untuk salinan (index hanya memuat nama) dan hasil baca model
+/// (index memuat teks model, yang tidak dihasilkan lagi tanpa --vision dan bisa berbeda tiap kali).
+fn isi_berubah(
+    status_lama: &str,
+    sidik_lama: Option<&str>,
+    sidik_baru: Option<&str>,
+    potongan_berbeda: impl FnOnce() -> Result<bool>,
+) -> Result<bool> {
+    let tanpa_isi_sendiri = matches!(status_lama, status::SALINAN | status::VISION);
+    match (sidik_lama, sidik_baru) {
+        (Some(lama), Some(baru)) if lama == baru => Ok(false),
+        (Some(_), Some(_)) if tanpa_isi_sendiri => Ok(true),
+        _ if tanpa_isi_sendiri => Ok(false),
+        _ => potongan_berbeda(),
+    }
+}
+
+/// Pencatatan Info Update satu sumber dalam satu ingest yang tidak membangun index.
+struct CatatInfo {
+    /// Tanggal WIB saat ingest mulai.
+    tanggal: time::Date,
+    /// Label sumber di config ingest (JSON).
+    visibility: String,
+    /// Sumber belum punya dokumen saat ingest ini mulai.
+    sumber_baru: bool,
+}
+
+/// Info Update yang gagal dicatat tidak menggagalkan ingest; dokumennya sudah terindeks.
+async fn catat_info_update(
+    db: &Db,
+    source: &str,
+    catat: &CatatInfo,
+    mut perubahan: info_update::Perubahan,
+) {
+    perubahan.sumber_baru = catat.sumber_baru;
+    let hasil =
+        info_update::catat_sumber(db, source, &catat.visibility, catat.tanggal, perubahan).await;
+    if let Err(error) = hasil {
+        println!("{source}: Info Update gagal dicatat: {error:#}");
+    }
 }
 
 /// Versi aturan tanggal dokumen (`docdate`). Dinaikkan kalau aturannya berubah, supaya
@@ -2069,6 +2228,7 @@ fn carry_vision(index: &DocIndex, id: i64, chunks: i64, pages: u32) -> Result<Op
         email: String::new(),
         name: String::new(),
         departments: vec![],
+        big_five: false,
         role: crate::acl::Role::Admin,
     };
     let Some((total, hits)) = index.document_chunks(id, &admin, 0, MAX_CHUNKS_PER_DOC)? else {
@@ -2325,8 +2485,8 @@ mod tests {
             2
         );
         assert_eq!(
-            vision_sections("Foto mesin roll", false),
-            [(None, "Foto mesin roll".to_string())]
+            vision_sections("Foto mesin press", false),
+            [(None, "Foto mesin press".to_string())]
         );
         assert_eq!(vision_image_mime("jpeg"), Some("image/jpeg"));
         assert_eq!(vision_image_mime("heic"), None);
@@ -3578,6 +3738,7 @@ visibility = {visibility}
             email: "a@example.com".into(),
             name: "A".into(),
             departments: vec![department.into()],
+            big_five: false,
             role: crate::acl::Role::User,
         }
     }
@@ -3649,6 +3810,7 @@ visibility = {visibility}
             email: String::new(),
             name: String::new(),
             departments: vec![],
+            big_five: false,
             role: crate::acl::Role::Admin,
         };
         let text = |name: &str| {
@@ -3784,6 +3946,7 @@ visibility = {visibility}
                 name: "Semua".into(),
                 path,
                 visibility: crate::acl::Visibility::Umum,
+                rujukan: false,
             });
             let error = run(&cfg, false, None).await.unwrap_err().to_string();
             assert!(error.contains("Uji dan Semua bertumpuk"), "{error}");
@@ -3804,6 +3967,7 @@ visibility = {visibility}
             name: "Kedua".into(),
             path: base.join("kedua"),
             visibility: crate::acl::Visibility::Umum,
+            rujukan: false,
         });
         let dir = search::version_dir(&cfg.data_dir, INDEX_VERSION);
         let marker = dir.join(search::COMPLETE);
@@ -4169,7 +4333,7 @@ visibility = {visibility}
         std::fs::create_dir_all(docs.join("data/files/7")).unwrap();
         std::fs::write(
             docs.join("sop.txt"),
-            "Prosedur kalibrasi mesin roll setiap minggu.",
+            "Prosedur kalibrasi mesin press setiap minggu.",
         )
         .unwrap();
         std::fs::write(
@@ -4221,6 +4385,380 @@ visibility = {{ type = "umum" }}
         assert_eq!(indexed, [("Uji".to_string(), "sop.txt".to_string())]);
         drop(db);
         std::fs::remove_dir_all(&base).unwrap();
+    }
+
+    /// Info Update per sumber, dijumlah per hari: (baru, diubah, dihapus, sumber baru, contoh).
+    async fn info_update_totals(data: &Path) -> BTreeMap<String, (i64, i64, i64, bool, String)> {
+        let db = Db::open(data).unwrap();
+        db.call(|c| {
+            let mut stmt = c.prepare(
+                "SELECT source, SUM(baru), SUM(diubah), SUM(dihapus), MAX(sumber_baru),
+                        group_concat(contoh, ' ')
+                 FROM info_update_sumber GROUP BY source",
+            )?;
+            let rows = stmt.query_map([], |r| {
+                Ok((
+                    r.get(0)?,
+                    (r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?),
+                ))
+            })?;
+            Ok(rows.collect::<rusqlite::Result<BTreeMap<_, _>>>()?)
+        })
+        .await
+        .unwrap()
+    }
+
+    /// Entri Sumber Data yang terlihat user satu departemen di server dengan config `server`.
+    async fn info_update_visible(data: &Path, department: &str, server: &Config) -> String {
+        let db = Db::open(data).unwrap();
+        let (user, sources) = (user(department), server.sources.clone());
+        let list = db
+            .call(move |c| info_update::daftar(c, &user, &sources, db::now_millis()))
+            .await
+            .unwrap();
+        let json = serde_json::to_value(&list).unwrap();
+        let sumber: Vec<_> = json["entri"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|e| e["grup"] == "sumber")
+            .cloned()
+            .collect();
+        serde_json::to_string(&sumber).unwrap()
+    }
+
+    #[tokio::test]
+    async fn info_update_only_counts_new_changed_and_removed_content() {
+        let base =
+            std::env::temp_dir().join(format!("rag-hub-info-update-{}", rand::random::<u64>()));
+        let docs = base.join("docs");
+        fs::create_dir_all(&docs).unwrap();
+        let sop = docs.join("sop.txt");
+        let isi = "Prosedur kalibrasi mikrometer setiap enam bulan.";
+        fs::write(&sop, isi).unwrap();
+        let data = base.join("data");
+        let umum = test_config(&base, r#"{ type = "umum" }"#);
+        // Index pertama dibangun: tidak ada yang diumumkan.
+        run(&umum, false, None).await.unwrap();
+        assert!(info_update_totals(&data).await.is_empty());
+
+        fs::write(
+            docs.join("baru.txt"),
+            "Instruksi kerja pengemasan produk contoh.",
+        )
+        .unwrap();
+        assert_eq!(run(&umum, false, None).await.unwrap().read, 1);
+        let satu = BTreeMap::from([("Uji".to_string(), (1, 0, 0, false, r#"["baru"]"#.into()))]);
+        assert_eq!(info_update_totals(&data).await, satu);
+
+        // Isi sama dengan waktu ubah lain (misalnya file ditarik ulang dari ARCHIVE): dibaca ulang
+        // tanpa diumumkan.
+        fs::write(&sop, isi).unwrap();
+        File::options()
+            .write(true)
+            .open(&sop)
+            .unwrap()
+            .set_modified(UNIX_EPOCH + Duration::from_secs(1_700_000_000))
+            .unwrap();
+        assert_eq!(run(&umum, false, None).await.unwrap().read, 1);
+        // Label akses berubah, baca ulang penuh, dan embedding: semua file dibaca, tidak ada
+        // yang diumumkan.
+        let review = test_config(
+            &base,
+            r#"{ type = "departemen", departments = ["Review"] }"#,
+        );
+        assert_eq!(run(&review, false, None).await.unwrap().read, 2);
+        // Akses diperketat tanpa perubahan isi: entri lama (contoh judul "baru") ikut tertutup,
+        // juga di server yang masih memakai config lama.
+        assert_eq!(info_update_visible(&data, "Operasional", &umum).await, "[]");
+        assert!(
+            info_update_visible(&data, "Review", &umum)
+                .await
+                .contains("baru")
+        );
+        assert_eq!(run(&review, true, None).await.unwrap().read, 2);
+        let mut makna = test_config(
+            &base,
+            r#"{ type = "departemen", departments = ["Review"] }"#,
+        );
+        makna.makna = Some(crate::config::MaknaConfig {
+            model: base.join("model"),
+            ort_dylib: None,
+            threads: 2,
+            gpu: false,
+        });
+        let (called, mut received) = tokio::sync::oneshot::channel();
+        run_with_embed(&makna, false, None, |_, _, _| {
+            let _ = called.send(());
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert_eq!(received.try_recv(), Ok(()));
+        assert_eq!(info_update_totals(&data).await, satu);
+
+        // Isi berubah dan file dihapus. Label disimpan sesuai config ingest.
+        fs::write(&sop, "Prosedur kalibrasi jangka sorong setiap tiga bulan.").unwrap();
+        fs::remove_file(docs.join("baru.txt")).unwrap();
+        assert_eq!(
+            run(&review, false, None).await.unwrap(),
+            Summary {
+                read: 1,
+                removed: 1
+            }
+        );
+        let (baru, diubah, dihapus, sumber_baru, contoh) =
+            info_update_totals(&data).await.remove("Uji").unwrap();
+        assert_eq!((baru, diubah, dihapus, sumber_baru), (1, 1, 1, false));
+        assert!(
+            contoh.contains(r#""baru""#) && contoh.contains(r#""sop""#),
+            "{contoh}"
+        );
+        let db = Db::open(&data).unwrap();
+        let labels: Vec<String> = db
+            .call(|c| {
+                let mut stmt = c.prepare("SELECT DISTINCT visibility FROM info_update_sumber")?;
+                let rows = stmt.query_map([], |r| r.get(0))?;
+                Ok(rows.collect::<rusqlite::Result<_>>()?)
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            labels,
+            [serde_json::to_string(&review.sources[0].visibility).unwrap()]
+        );
+        drop(db);
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn info_update_announces_new_sources_but_never_the_data_folder() {
+        // Folder data server (lampiran chat dan File Saya) ada di dalam folder sumber.
+        let base =
+            std::env::temp_dir().join(format!("rag-hub-info-sumber-{}", rand::random::<u64>()));
+        let docs = base.join("docs");
+        let data = docs.join("data");
+        let baru = base.join("baru");
+        fs::create_dir_all(data.join("files/7")).unwrap();
+        fs::create_dir_all(&baru).unwrap();
+        fs::write(docs.join("sop.txt"), "Prosedur kalibrasi mesin press.").unwrap();
+        let config = |dengan_baru: bool| -> Config {
+            let mut text = format!(
+                r#"data_dir = {data:?}
+[azure]
+endpoint = "http://127.0.0.1:9"
+deployment = "x"
+[[sources]]
+name = "Uji"
+path = {docs:?}
+visibility = {{ type = "umum" }}
+"#,
+                data = data.to_string_lossy(),
+                docs = docs.to_string_lossy(),
+            );
+            if dengan_baru {
+                text += &format!(
+                    "[[sources]]\nname = \"Baru\"\npath = {:?}\nvisibility = {{ type = \"umum\" }}\n",
+                    baru.to_string_lossy()
+                );
+            }
+            toml::from_str(&text).unwrap()
+        };
+        run(&config(false), false, None).await.unwrap();
+        fs::write(
+            data.join("files/7/lampiran.txt"),
+            "Lampiran milik user tujuh, bukan dokumen kantor.",
+        )
+        .unwrap();
+        assert_eq!(run(&config(false), false, None).await.unwrap().read, 0);
+        assert!(info_update_totals(&data).await.is_empty());
+
+        fs::write(baru.join("a.txt"), "Standar produk contoh.").unwrap();
+        fs::write(baru.join("b.txt"), "Standar produk contoh.").unwrap();
+        assert_eq!(run(&config(true), false, None).await.unwrap().read, 2);
+        let mut totals = info_update_totals(&data).await;
+        let (baru_n, diubah, dihapus, sumber_baru, contoh) = totals.remove("Baru").unwrap();
+        assert_eq!((baru_n, diubah, dihapus, sumber_baru), (2, 0, 0, true));
+        // File dibaca bersamaan, jadi urutan contohnya bebas.
+        assert!(
+            contoh == r#"["a","b"]"# || contoh == r#"["b","a"]"#,
+            "{contoh}"
+        );
+        assert!(totals.is_empty());
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn info_update_change_uses_the_content_fingerprint_first() {
+        let beda = || Ok(true);
+        let sama = || Ok(false);
+        // Sidik sama: tidak berubah, apa pun isi index-nya.
+        assert!(!isi_berubah(status::OK, Some("b1"), Some("b1"), beda).unwrap());
+        assert!(!isi_berubah(status::SALINAN, Some("b1"), Some("b1"), beda).unwrap());
+        // Sidik beda: isi teks yang dibaca sendiri tetap dibandingkan; salinan dan hasil model
+        // tidak punya isi sendiri di index, jadi sidik yang menentukan.
+        assert!(isi_berubah(status::OK, Some("b1"), Some("b2"), beda).unwrap());
+        assert!(!isi_berubah(status::OK, Some("b1"), Some("b2"), sama).unwrap());
+        assert!(isi_berubah(status::SALINAN, Some("b1"), Some("b2"), sama).unwrap());
+        assert!(isi_berubah(status::VISION, Some("b1"), Some("b2"), sama).unwrap());
+        // Tanpa sidik: potongan index untuk isi sendiri, tidak dihitung untuk salinan dan model.
+        assert!(isi_berubah(status::ARCHIVE, None, None, beda).unwrap());
+        assert!(isi_berubah(status::OK, Some("b1"), None, beda).unwrap());
+        assert!(!isi_berubah(status::SALINAN, None, Some("b2"), beda).unwrap());
+        assert!(!isi_berubah(status::VISION, Some("b1"), None, beda).unwrap());
+    }
+
+    /// Waktu ubah baru dengan isi yang sama, seperti file yang ditarik ulang dari ARCHIVE. Hanya
+    /// beberapa detik lebih awal, supaya tahunnya (bagian kunci kelompok salinan) tetap sama.
+    fn touch(path: &Path) {
+        let file = File::options().write(true).open(path).unwrap();
+        let modified = file.metadata().unwrap().modified().unwrap();
+        file.set_modified(modified - Duration::from_secs(5))
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn info_update_ignores_repulled_duplicates_and_vision_reads() {
+        let base =
+            std::env::temp_dir().join(format!("rag-hub-info-sidik-{}", rand::random::<u64>()));
+        let docs = base.join("docs");
+        fs::create_dir_all(&docs).unwrap();
+        let data = base.join("data");
+        fs::write(docs.join("a.txt"), "Instruksi kerja pengemasan produk.").unwrap();
+        fs::write(docs.join("b.txt"), "Instruksi kerja pengemasan produk.").unwrap();
+        fs::write(docs.join("scan.png"), b"Berkas gambar sintetis").unwrap();
+        let cfg = test_config(&base, r#"{ type = "umum" }"#);
+        run(&cfg, false, None).await.unwrap();
+        assert_eq!(rows(&base).await["b.txt"].0, status::SALINAN);
+
+        // Salinan ditarik ulang: isinya sama, waktu ubahnya baru.
+        touch(&docs.join("b.txt"));
+        assert_eq!(run(&cfg, false, None).await.unwrap().read, 1);
+        assert_eq!(rows(&base).await["b.txt"].0, status::SALINAN);
+        assert!(info_update_totals(&data).await.is_empty());
+
+        // Scan yang teksnya dibaca model, lalu ditarik ulang dan dibaca tanpa --vision. Sidiknya
+        // belum tercatat (baris ditulis binary lama).
+        let id = rows(&base).await["scan.png"].2;
+        let index = DocIndex::open(&cfg.data_dir).unwrap();
+        let mut writer = index.writer().unwrap();
+        index.delete_document(&writer, id);
+        index
+            .add_chunk(
+                &writer,
+                search::NewChunk {
+                    doc_id: id,
+                    n: 0,
+                    source: "Uji",
+                    title: "scan",
+                    rel_path: "scan.png",
+                    acl: &["umum".into()],
+                    page: Some(1),
+                    text: "Hasil baca model fiktif.",
+                    file_type: "gambar/scan",
+                    years: &[],
+                },
+            )
+            .unwrap();
+        writer.commit().unwrap();
+        writer.wait_merging_threads().unwrap();
+        drop(index);
+        let db = Db::open(&cfg.data_dir).unwrap();
+        db.call(move |c| {
+            c.execute(
+                &format!(
+                    "UPDATE {INDEX_TABLE} SET status = ?1, version = ?2, pages = 1, chunks = 1,
+                     sidik_isi = NULL, sidik_indexed_at = NULL WHERE id = ?3"
+                ),
+                params![
+                    status::VISION,
+                    indexed_version("png", status::VISION, true, 0),
+                    id
+                ],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        drop(db);
+        touch(&docs.join("scan.png"));
+        assert_eq!(run(&cfg, false, None).await.unwrap().read, 1);
+        assert!(info_update_totals(&data).await.is_empty());
+
+        // Isi salinan benar-benar berubah: dihitung diperbarui.
+        fs::write(
+            docs.join("b.txt"),
+            "Instruksi kerja pengemasan produk contoh.",
+        )
+        .unwrap();
+        assert_eq!(run(&cfg, false, None).await.unwrap().read, 1);
+        let totals = info_update_totals(&data).await;
+        assert_eq!(
+            totals["Uji"],
+            (0, 1, 0, false, r#"["b"]"#.to_string()),
+            "{totals:?}"
+        );
+        let _ = fs::remove_dir_all(&base);
+    }
+
+    #[tokio::test]
+    async fn info_update_keeps_counts_of_an_interrupted_first_ingest() {
+        let base =
+            std::env::temp_dir().join(format!("rag-hub-info-henti-{}", rand::random::<u64>()));
+        let (docs, baru) = (base.join("docs"), base.join("baru"));
+        fs::create_dir_all(&docs).unwrap();
+        fs::create_dir_all(&baru).unwrap();
+        fs::write(docs.join("sop.txt"), "Prosedur kalibrasi mesin press.").unwrap();
+        let data = base.join("data");
+        let mut cfg = test_config(&base, r#"{ type = "umum" }"#);
+        run(&cfg, false, None).await.unwrap();
+
+        // Sumber baru lebih dari satu batch. Ingest pertamanya terhenti saat menyimpan batch
+        // kedua (file terakhir), setelah batch pertama tersimpan.
+        let total = COMMIT_EVERY + 10;
+        for i in 0..total - 1 {
+            fs::write(
+                baru.join(format!("d{i:03}.txt")),
+                format!("Panduan app nomor {i} tentang transfer order."),
+            )
+            .unwrap();
+        }
+        fs::write(baru.join("z-terakhir.txt"), "Panduan app penutup.").unwrap();
+        cfg.sources.push(SourceConfig {
+            name: "app-Docs".into(),
+            path: baru.clone(),
+            visibility: crate::acl::Visibility::Umum,
+            rujukan: false,
+        });
+        let db = Db::open(&data).unwrap();
+        db.call(|c| {
+            c.execute_batch(&format!(
+                "CREATE TRIGGER uji_henti BEFORE UPDATE OF status ON {INDEX_TABLE}
+                 WHEN NEW.rel_path = 'z-terakhir.txt' AND NEW.status = 'ok'
+                 BEGIN SELECT RAISE(ABORT, 'ingest uji terhenti'); END;"
+            ))?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert!(run(&cfg, false, None).await.is_err());
+        let terhenti = info_update_totals(&data).await;
+        assert_eq!(terhenti["app-Docs"].0, COMMIT_EVERY as i64, "{terhenti:?}");
+        assert!(terhenti["app-Docs"].3);
+
+        // Ingest berikutnya membaca sisanya: tetap "Sumber baru" dengan jumlah semua file.
+        db.call(|c| Ok(c.execute_batch("DROP TRIGGER uji_henti")?))
+            .await
+            .unwrap();
+        drop(db);
+        assert_eq!(run(&cfg, false, None).await.unwrap().read, 10);
+        let (n, diubah, dihapus, sumber_baru, _) =
+            info_update_totals(&data).await.remove("app-Docs").unwrap();
+        assert_eq!(
+            (n, diubah, dihapus, sumber_baru),
+            (total as i64, 0, 0, true)
+        );
+        let _ = fs::remove_dir_all(&base);
     }
 
     #[tokio::test]

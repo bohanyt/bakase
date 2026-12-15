@@ -1,9 +1,9 @@
-import { DownloadSimpleIcon } from "@phosphor-icons/react";
+import { ArrowSquareOutIcon, DownloadSimpleIcon } from "@phosphor-icons/react";
 import { useEffect, useState } from "react";
 import { Streamdown, type ControlsConfig } from "streamdown";
 import { api, ApiError } from "./api";
 import { BlockedImage } from "./BlockedImage";
-import { CHUNK_GONE, isSourceImage, pdfCitationNote, showPdfAfterChunkError, sourcePreviewPage, sourcePreviewText, statusNote, type DocumentItem } from "./documents";
+import { CC_BY_LICENSE, CHUNK_GONE, isSourceImage, pdfCitationNote, referenceNote, showPdfAfterChunkError, sourcePreviewPage, sourcePreviewText, statusNote, type DocumentItem } from "./documents";
 import { FileIcon } from "./FileIcon";
 import { ImageSourceThumb } from "./ImageGallery";
 import { DOCUMENT_REMARK_PLUGINS } from "./markdownText";
@@ -17,6 +17,10 @@ type Chunk = {
   page: number | null;
   text: string;
   document: Pick<DocumentItem, "pages" | "status" | "sheet_count">;
+  /** Halaman Microsoft Learn untuk docs resmi Business Central. */
+  tautan?: string | null;
+  /** Potongan dari sumber rujukan (docs resmi), perlu atribusi CC BY. */
+  rujukan?: boolean;
 };
 
 /** Spreadsheet dan dokumen Office dibaca sebagai markdown (tabel, judul). */
@@ -58,6 +62,32 @@ export function ChunkText({ kind, text }: { kind: string; text: string }) {
         {MARKDOWN_KINDS.has(kind) ? text : keepLines(text)}
       </Streamdown>
     </div>
+  );
+}
+
+/** Tombol ke halaman Microsoft Learn untuk docs resmi Business Central. */
+export function LearnAction({ href, title }: { href: string; title: string }) {
+  return (
+    <a className="icon-btn" href={href} target="_blank" rel="noopener noreferrer"
+      aria-label={`Buka ${title} di Microsoft Learn`} title="Buka di Microsoft Learn">
+      <ArrowSquareOutIcon size={18} />
+    </a>
+  );
+}
+
+/** Atribusi CC BY 4.0 untuk isi sumber rujukan, dengan tautan Learn kalau ada. */
+export function ReferenceNote({ learn }: { learn: string | null }) {
+  return (
+    <>
+      Disadur dan diringkas dari docs resmi Microsoft,{" "}
+      <a href={CC_BY_LICENSE} target="_blank" rel="noopener noreferrer">CC BY 4.0</a>.
+      {learn && (
+        <>
+          {" "}Isi lengkap dan terbaru ada di{" "}
+          <a href={learn} target="_blank" rel="noopener noreferrer">Microsoft Learn</a>.
+        </>
+      )}
+    </>
   );
 }
 
@@ -113,6 +143,14 @@ export function SourcePreview({
     || (error && showPdfAfterChunkError(error.status) && source.doc_id > 0));
   const url = `/api/documents/${source.doc_id}/file`;
   const quoteSource = [title, placeLabel(source.kind, page)].filter(Boolean).join(" · ");
+  const counted = data?.document;
+  const reference = referenceNote(data?.rujukan, data?.tautan);
+  const learn = reference?.learn;
+  const subtitle = [
+    kindLabel(source.kind),
+    counted?.sheet_count ? counted.sheet_count + " sheet" : source.kind === "pdf" && counted?.pages ? counted.pages + " halaman" : "",
+    source.source,
+  ].filter(Boolean).join(" · ");
   const text = data?.text ? (
     <DocumentText text={sourcePreviewText(data.text, source.kind, data.document.status, data.document.sheet_count)}
       kind={source.kind} quoteSource={quoteSource} />
@@ -130,7 +168,9 @@ export function SourcePreview({
   ) : text ? (
     <>
       {text}
-      <p className="preview-note">Ini potongan yang dibaca Bakase. Isi lengkapnya ada di dokumen asli.</p>
+      <p className="preview-note">
+        {reference ? <ReferenceNote learn={reference.learn} /> : "Ini potongan yang dibaca Bakase. Isi lengkapnya ada di dokumen asli."}
+      </p>
     </>
   ) : data && <p className="doc-note">{statusNote(data.document.status)}</p>;
 
@@ -138,11 +178,15 @@ export function SourcePreview({
     <PreviewPanel
       title={title}
       titleHint={source.title}
+      subtitle={subtitle}
       icon={<FileIcon kind={source.kind} size={22} />}
       actions={
-        <a className="text-btn" href={url} download>
-          <DownloadSimpleIcon size={16} /> Unduh asli
-        </a>
+        <>
+          {learn && <LearnAction href={learn} title={title} />}
+          <a className="icon-btn" href={url} download aria-label={`Unduh asli ${title}`} title="Unduh asli">
+            <DownloadSimpleIcon size={18} />
+          </a>
+        </>
       }
       width={width}
       overlay={overlay}

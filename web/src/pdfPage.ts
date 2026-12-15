@@ -1,6 +1,7 @@
 import { AnnotationMode, GlobalWorkerOptions, PDFDataRangeTransport, TextLayer, getDocument, version, type PDFPageProxy } from "pdfjs-dist";
 import workerUrl from "pdfjs-dist/build/pdf.worker.min.mjs?url&no-inline";
 import { findPdfHighlight } from "./pdfHighlight";
+import { kepadatanDasar } from "./pdfTajam";
 import "./pdfPage.css";
 
 GlobalWorkerOptions.workerSrc = workerUrl;
@@ -68,21 +69,33 @@ export async function drawPdfThumbnail(url: string, number: number, canvas: HTML
   }
 }
 
-export function drawPdfPage(page: PDFPageProxy, viewport: ReturnType<PDFPageProxy["getViewport"]>, canvas: HTMLCanvasElement, container: HTMLDivElement) {
-  const density = Math.min(window.devicePixelRatio || 1, 2, Math.sqrt(8_000_000 / (viewport.width * viewport.height)));
+type PdfViewport = ReturnType<PDFPageProxy["getViewport"]>;
+
+function renderBitmap(page: PDFPageProxy, viewport: PdfViewport, canvas: HTMLCanvasElement, density: number) {
   canvas.width = Math.max(1, Math.floor(viewport.width * density));
   canvas.height = Math.max(1, Math.floor(viewport.height * density));
-  canvas.style.height = `${viewport.height}px`;
-  container.style.setProperty("--total-scale-factor", String(viewport.scale * viewport.userUnit));
-  container.replaceChildren();
-  const render = page.render({
+  return page.render({
     canvas,
     viewport,
     transform: [canvas.width / viewport.width, 0, 0, canvas.height / viewport.height, 0, 0],
     annotationMode: AnnotationMode.DISABLE,
   });
+}
+
+export function drawPdfPage(page: PDFPageProxy, viewport: PdfViewport, canvas: HTMLCanvasElement, container: HTMLDivElement) {
+  const render = renderBitmap(page, viewport, canvas, kepadatanDasar(viewport.width, viewport.height, window.devicePixelRatio));
+  canvas.style.height = `${viewport.height}px`;
+  container.style.setProperty("--total-scale-factor", String(viewport.scale * viewport.userUnit));
+  container.replaceChildren();
   const layer = new TextLayer({ textContentSource: page.streamTextContent(), container, viewport });
   return { done: Promise.all([render.promise, layer.render()]), layer, cancel: () => { render.cancel(); layer.cancel(); } };
+}
+
+/** Halaman sebagai gambar saja dengan kepadatan `density`, untuk lapisan tajam di atas gambar
+ * pertama. Lapisan teks tetap milik gambar pertama. */
+export function drawPdfBitmap(page: PDFPageProxy, viewport: PdfViewport, canvas: HTMLCanvasElement, density: number) {
+  const render = renderBitmap(page, viewport, canvas, density);
+  return { done: render.promise, cancel: () => render.cancel() };
 }
 
 export function markPdfCitation(layer: TextLayer, excerpt: string) {

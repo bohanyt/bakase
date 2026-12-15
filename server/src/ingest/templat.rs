@@ -118,6 +118,7 @@ pub(super) async fn tandai(
         email: String::new(),
         name: String::new(),
         departments: vec![],
+        big_five: false,
         role: crate::acl::Role::Admin,
     };
     let mut filled = Vec::new();

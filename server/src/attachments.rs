@@ -1924,7 +1924,7 @@ pub fn read_attachment_tool() -> Value {
     json!({
         "type": "function",
         "name": "read_attachment",
-        "description": "Baca teks lampiran dari user di percakapan ini (PDF, Word, PowerPoint, Excel, atau teks), per halaman. Pakai kalau isi lampiran tidak ada di pesan (lampiran dari pesan sebelumnya) atau terpotong. Id lampiran ada di catatan [Lampiran di pesan ini: ...]. Untuk sel Excel (.xlsx atau .xls), read_xlsx lebih tepat. Hasil Excel memuat nilai tersimpan dan rumus .xlsx yang terbaca. Lampiran .xls hanya memuat nilai. Kalau ada next_from, panggil lagi dengan from itu.",
+        "description": "Baca teks lampiran dari user di percakapan ini atau di File Saya (PDF, Word, PowerPoint, Excel, teks, atau hasil baca gambar), per halaman. Pakai kalau isi lampiran tidak ada di pesan (lampiran dari pesan sebelumnya) atau terpotong. Id lampiran ada di catatan [Lampiran di pesan ini: ...] atau di hasil File Saya dari search_documents. Untuk sel Excel (.xlsx atau .xls), read_xlsx lebih tepat. Hasil Excel memuat nilai tersimpan dan rumus .xlsx yang terbaca. Lampiran .xls hanya memuat nilai. Kalau ada next_from, panggil lagi dengan from itu.",
         "parameters": {
             "type": "object",
             "properties": {
@@ -1947,6 +1947,9 @@ fn json_len(ch: char) -> usize {
     }
 }
 
+/// Catatan untuk model saat membaca gambar lewat `read_attachment`.
+const BACAAN_GAMBAR: &str = "Ini hasil baca model atas gambar (deskripsi singkat dan teks yang terbaca), bisa keliru. Gambar aslinya hanya terlihat kalau dilampirkan di pesan.";
+
 pub fn read_text_page(
     kind: &str,
     spec: &Value,
@@ -1959,7 +1962,8 @@ pub fn read_text_page(
         }
         return Err("File itu dibuat Bakase, bukan lampiran dari user; baca dengan read_xlsx atau read_docx.".into());
     }
-    if is_image(kind) {
+    let gambar = is_image(kind);
+    if gambar && spec["isi_gambar"] != true {
         return Err("Lampiran itu gambar, jadi tidak ada teks untuk dibaca. Gambar dari beberapa pesan terakhir ikut terkirim sebagai gambar; kalau sudah tidak terlihat, minta user melampirkannya lagi.".into());
     }
     let text = if kind == "xls" {
@@ -1994,6 +1998,9 @@ pub fn read_text_page(
     });
     if kind == "xls" {
         out["catatan_rumus"] = json!(XLS_VALUES_NOTE);
+    }
+    if gambar {
+        out["catatan_gambar"] = json!(BACAAN_GAMBAR);
     }
     if spec["peringatan_rumus"] == true {
         out["peringatan"] = json!(formula_warning(kind));
@@ -2368,6 +2375,20 @@ mod tests {
         assert!(second.get("next_from").is_none());
         assert_eq!(second["to"], 10_000);
         assert!(read_text_page("png", &json!({ "lampiran": true, "text": "" }), 0, 9_000).is_err());
+        // Gambar yang sudah dibaca model untuk File Saya bisa dibaca hasilnya, dengan catatan.
+        let foto = json!({ "lampiran": true, "name": "IMG.png", "text": "Foto label.\n\nLOT 7", "isi_gambar": true });
+        let page = read_text_page("png", &foto, 0, 9_000).unwrap();
+        assert_eq!(page["text"], "Foto label.\n\nLOT 7");
+        assert_eq!(page["catatan_gambar"], BACAAN_GAMBAR);
+        assert!(
+            read_text_page(
+                "png",
+                &json!({ "lampiran": true, "text": "LOT 7" }),
+                0,
+                9_000
+            )
+            .is_err()
+        );
         let app = json!({ "filename": "Rekap", "sheets": [] });
         assert!(
             read_text_page("xlsx", &app, 0, 9_000)

@@ -667,6 +667,7 @@ mod tests {
             name: "Uji".into(),
             path: temp.0.clone(),
             visibility: crate::acl::Visibility::Umum,
+            rujukan: false,
         };
         for path in [
             "a.txt",
@@ -708,6 +709,7 @@ mod tests {
             name: name.into(),
             path: temp.0.join(name),
             visibility: crate::acl::Visibility::Umum,
+            rujukan: false,
         });
         for sizes in [HashMap::new(), HashMap::from([(3, HashSet::new())])] {
             let result = match_sources(&sources, &data, &sizes).unwrap();

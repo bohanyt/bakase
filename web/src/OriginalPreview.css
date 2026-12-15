@@ -9,7 +9,7 @@
   margin: 10px 14px 12px;
   background: var(--side);
   border: 1px solid var(--line);
-  border-radius: 12px;
+  border-radius: var(--radius-14);
   overflow: hidden;
 }
 
@@ -29,7 +29,7 @@
   display: flex;
   align-items: center;
   white-space: nowrap;
-  font-size: 0.82rem;
+  font-size: var(--fs-12);
   font-variant-numeric: tabular-nums;
 }
 
@@ -85,7 +85,7 @@
 .original-excerpt mark {
   background: var(--preview-paper-mark);
   color: inherit;
-  border-radius: 2px;
+  border-radius: 2px; /* Tetap: sorotan teks kecil. */
   padding: 0 1px;
   box-decoration-break: clone;
 }
@@ -99,7 +99,24 @@
 }
 .original-sheet { position: relative; }
 .original-sheet canvas, .original-image { display: block; width: 100%; height: auto; }
-.original-image { border-radius: 2px; }
+
+/* Lapisan tajam di atas gambar pertama halaman PDF (pdfTajam.ts). Pemasangan pertama menyapu
+   dari atas ke bawah; tepi sapuannya lembut 24 px. */
+@property --pdf-scan {
+  syntax: "<length-percentage>";
+  inherits: false;
+  initial-value: 0%;
+}
+.pdf-sharp { position: absolute; inset: 0; pointer-events: none; }
+.original-sheet .pdf-sharp canvas { height: 100%; }
+.pdf-sharp[data-scan="true"] {
+  mask-image: linear-gradient(to bottom, #000 calc(var(--pdf-scan) - 24px), transparent var(--pdf-scan));
+  animation: pdf-scan 600ms ease-out forwards;
+}
+@keyframes pdf-scan {
+  to { --pdf-scan: calc(100% + 24px); }
+}
+.original-image { border-radius: var(--radius-6); }
 
 .original-failure {
   display: flex;
@@ -110,7 +127,7 @@
 }
 
 .original-notice { margin-bottom: 0; }
-.original-text-label { margin: 0 0 8px; color: #5d5d5d; font-size: 0.8rem; }
+.original-text-label { margin: 0 0 8px; color: #5d5d5d; font-size: var(--fs-12); }
 
 .original-failure button {
   color: var(--fg);
@@ -120,6 +137,7 @@
 
 @media (prefers-reduced-motion: reduce) {
   .original-stack > * { transition: none; }
+  .pdf-sharp[data-scan="true"] { animation: none; mask-image: none; }
 }
 
 /* Word dan PowerPoint asli. Tinggi bingkai mengikuti isinya; yang menggulir adalah panel. */

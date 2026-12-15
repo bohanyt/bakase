@@ -7,7 +7,7 @@
   --ts-hue: 223;
   --ts-dur: 0.4s;
   --ts-timing: cubic-bezier(0.65, 0, 0.35, 1);
-  font-size: 14px;
+  font-size: 14px; /* Tetap: satuan em untuk ukuran tombol, bukan teks yang terlihat. */
   display: inline-flex;
   align-items: center;
   line-height: 1;
@@ -22,7 +22,7 @@
 }
 .theme-switch__input {
   position: relative;
-  border-radius: 0.75em;
+  border-radius: 0.75em; /* Tetap: bentuk tombol dalam em. */
   cursor: pointer;
   display: block;
   width: 3em;
@@ -98,7 +98,7 @@
 }
 .theme-switch__part--3 ~ .theme-switch__part {
   background-color: hsl(var(--ts-hue), 10%, 10%);
-  border-radius: 0.0625em;
+  border-radius: 0.0625em; /* Tetap: sinar matahari dalam em. */
   top: 50%;
   left: 50%;
   width: 0.125em;

@@ -216,7 +216,7 @@ export function OfficePreview({ url, kind, title, slide, excerpt, fallback }: {
       {shown && fallback}
       {keepFrame && (
         <div className="office-viewer" hidden={shown === "slide"}>
-          <MediaViewer waiting={!ready} note={!ready && <OpeningNote text={progressText(progress)} share={progressShare(progress)} />}>
+          <MediaViewer waiting={!ready} wheelZoom={false} note={!ready && <OpeningNote text={progressText(progress)} share={progressShare(progress)} />}>
             <iframe
               key={attempt}
               ref={frame}

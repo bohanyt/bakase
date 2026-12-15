@@ -1,33 +1,12 @@
 import { DownloadSimpleIcon, MagnifyingGlassIcon } from "@phosphor-icons/react";
 import { useEffect, useId, useRef, useState } from "react";
 import { api } from "./api";
-import { attentionStatus, statusNote, UNSEARCHABLE_STATUSES, unsearchableSummary, type DocumentItem, type DocumentList } from "./documents";
+import { attentionStatus, rowDate, statusNote, UNSEARCHABLE_STATUSES, unsearchableSummary, type DocumentItem, type DocumentList } from "./documents";
 import { FileIcon } from "./FileIcon";
-import { calendarDate, fullDateTime, longDate } from "./time";
 
 type Sort = "judul" | "terbaru";
 
 const PAGE_SIZE = 50;
-
-const DATE_FROM: Record<string, string> = {
-  judul: "dari judul",
-  isi: "dari isi",
-  metadata: "dari metadata file",
-  archive: "dari tanggal upload ARCHIVE",
-};
-
-/** Tanggal dokumen kalau diketahui (asalnya di tooltip); kalau tidak, tanggal file diubah. */
-function rowDate(doc: DocumentItem): { text: string; tip: string } | null {
-  const date = calendarDate(doc.doc_date);
-  if (date) {
-    const text = longDate(date);
-    const from = doc.doc_date_from ? DATE_FROM[doc.doc_date_from] : undefined;
-    return { text, tip: [`Tanggal dokumen ${text}`, from].filter(Boolean).join(" · ") };
-  }
-  const seconds = Math.floor(doc.modified / 1000);
-  if (seconds <= 0) return null;
-  return { text: `diubah ${longDate(new Date(seconds * 1000))}`, tip: `Diubah ${fullDateTime(seconds)}` };
-}
 
 type Filter = { source: string | null; query: string; attentionOnly: boolean; sort: Sort };
 
@@ -262,8 +241,6 @@ export function DocumentsPage({ openId, onOpen }: { openId: number | null; onOpe
             </select>
           </div>
 
-          <DocumentAttention statuses={statuses} attentionOnly={attentionOnly} onFilter={setAttentionOnly} />
-
           {error && (
             <p className="form-error">
               {error}{" "}
@@ -274,9 +251,12 @@ export function DocumentsPage({ openId, onOpen }: { openId: number | null; onOpe
               )}
             </p>
           )}
-          <p className="docs-count" aria-live="polite">
-            {loading ? "Memuat…" : current && page ? `${page.total} file` : ""}
-          </p>
+          <div className="docs-meta">
+            <p className="docs-count" aria-live="polite">
+              {loading ? "Memuat…" : current && page ? `${page.total} file` : ""}
+            </p>
+            <DocumentAttention statuses={statuses} attentionOnly={attentionOnly} onFilter={setAttentionOnly} />
+          </div>
 
           <ul className="docs-list" aria-busy={loading}>
             {shown.map((d) => (

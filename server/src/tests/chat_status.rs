@@ -1,5 +1,5 @@
 use super::{
-    chat_trace::{Mock, after_partial, answer, completed},
+    chat_trace::{Mock, after_partial, answer, chat_until, completed, event},
     *,
 };
 
@@ -15,19 +15,22 @@ async fn detail(app: &Router, id: &str, cookie: &str) -> Value {
     .body
 }
 
+const PARTIAL_NOTE: &str = "[Jawaban ini berhenti sebelum selesai.]";
+
 #[tokio::test]
-async fn a_cut_answer_is_marked_in_history_and_for_the_model() {
+async fn a_cut_or_stopped_answer_is_marked_in_history_and_for_the_model() {
     let mut state = app_state();
     let vision = Mock::start(
         &mut state,
         vec![
             answer("Setengah jawaban."),
             answer("Sudah lengkap.") + &completed(json!([])),
+            answer("Jawaban ketiga.") + &completed(json!([])),
         ],
         false,
     )
     .await;
-    let app = router(state);
+    let app = router(state.clone());
     let cookie = admin_cookie(&app).await;
     let (_, sse) = chat(&app, &cookie, json!({ "message": "Uji terpotong" })).await;
     assert!(sse.contains("event: error") && sse.contains("event: done"));
@@ -46,12 +49,76 @@ async fn a_cut_answer_is_marked_in_history_and_for_the_model() {
     assert_eq!(messages[3]["content"], "Sudah lengkap.");
     assert!(messages[3].get("partial").is_none());
 
+    // Jawaban yang dihentikan user (`Ending::Stopped`) juga diberi catatan untuk model.
+    state
+        .db
+        .call(|c| {
+            Ok(c.execute(
+                "UPDATE messages SET partial = 2 WHERE content = 'Sudah lengkap.'",
+                [],
+            )?)
+        })
+        .await
+        .unwrap();
+    assert_eq!(
+        detail(&app, &id, &cookie).await["messages"][3]["stopped"],
+        true
+    );
+    chat(
+        &app,
+        &cookie,
+        json!({ "conversation_id": id, "message": "Lagi" }),
+    )
+    .await;
+
     let requests = vision.requests.lock().unwrap();
     let history = requests[1]["input"].to_string();
-    assert!(
-        history.contains("[Jawaban ini berhenti sebelum selesai.]"),
-        "{history}"
+    assert!(history.contains(PARTIAL_NOTE), "{history}");
+    let history = requests[2]["input"].to_string();
+    assert_eq!(history.matches(PARTIAL_NOTE).count(), 2, "{history}");
+}
+
+#[tokio::test]
+async fn a_stop_during_a_page_action_leaves_the_step_pending() {
+    let mut state = app_state();
+    let call = json!({"type": "function_call", "call_id": "sorot", "name": "sorot",
+        "arguments": "{\"ref\":\"e1\"}"});
+    let _vision = Mock::start(
+        &mut state,
+        vec![
+            event(
+                "response.output_item.added",
+                json!({"output_index": 0, "item": call}),
+            ) + &completed(json!([call])),
+        ],
+        false,
+    )
+    .await;
+    let app = router(state.clone());
+    let cookie = admin_cookie(&app).await;
+    let page = uploaded(
+        &app,
+        &cookie,
+        "Halaman - Uji.md",
+        b"# Uji\n\n- tombol [e1]".to_vec(),
+    )
+    .await;
+    let request = json!({
+        "message": "Sorot tombolnya", "attachments": [page],
+        "page": {"origin": "chrome-extension://ponmlkjihgfedcbaponmlkjihgfedcba", "attachment_id": page},
+    });
+    // Browser pergi saat aksi halaman masih menunggu tab.
+    let (id, body) = chat_until(&app, &cookie, request, "event: page_action").await;
+    drop(body);
+    // Menunggu giliran selesai, termasuk menyimpan jawabannya.
+    state.traces.flush().await;
+    let saved = detail(&app, &id, &cookie).await["messages"][1].clone();
+    assert_eq!(saved["stopped"], true, "{saved}");
+    assert_eq!(
+        saved["steps"],
+        json!([{"id": "sorot", "label": "Menyorot elemen…", "done": false, "failed": false}])
     );
+    std::fs::remove_dir_all(&state.files_dir).unwrap();
 }
 
 #[tokio::test]

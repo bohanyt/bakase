@@ -1,6 +1,6 @@
 import { useAuiState } from "@assistant-ui/react";
 import { ThumbsDownIcon, ThumbsUpIcon } from "@phosphor-icons/react";
-import { useState, type FormEvent } from "react";
+import { useState, type FormEvent, type ReactNode } from "react";
 import { api } from "./api";
 import type { AnswerMeta, Rating } from "./messages";
 
@@ -11,8 +11,9 @@ const REASONS = [
   { id: "lainnya", label: "Lainnya" },
 ];
 
-/** 👍/👎 untuk satu jawaban. 👎 membuka form alasan, komentar, dan pilihan berbagi. */
-export function Feedback() {
+/** 👍/👎 untuk satu jawaban. 👎 membuka form alasan, komentar, dan pilihan berbagi.
+ * `children` (tombol lain di baris aksi) dirender sebelum form, supaya urutan Tab sama dengan tampilan. */
+export function Feedback({ children }: { children?: ReactNode }) {
   const meta = useAuiState((s) => s.message.metadata?.custom as AnswerMeta | undefined);
   const messageId = meta?.messageId;
   const [rating, setRating] = useState<Rating | null>(meta?.feedback ?? null);
@@ -22,7 +23,7 @@ export function Feedback() {
   const [error, setError] = useState<string | null>(null);
 
   // Jawaban yang gagal disimpan tidak punya ID, jadi tidak bisa dinilai.
-  if (messageId === undefined) return null;
+  if (messageId === undefined) return children;
 
   async function send(body: Record<string, unknown>) {
     setError(null);
@@ -81,6 +82,7 @@ export function Feedback() {
       </button>
       {thanks && !formOpen && <span className="fb-thanks">Terima kasih atas masukannya.</span>}
       {error && <span className="fb-error">{error}</span>}
+      {children}
       {formOpen && (
         <form className="fb-form" onSubmit={submitDetail}>
           <p className="fb-title">Apa yang kurang?</p>

@@ -844,7 +844,7 @@ mod tests {
             let db = Db::open(&dir).unwrap();
             db.call(|c| Ok(c.execute_batch(
                 "INSERT INTO users (id,email,name,password_hash,created_at) VALUES (1,'uji@example.test','Uji','x',0);
-                 INSERT INTO conversations VALUES ('uji',1,'uji',0,0);
+                 INSERT INTO conversations (id, user_id, title, created_at, updated_at) VALUES ('uji',1,'uji',0,0);
                  INSERT INTO messages (id,conversation_id,role,content,created_at) VALUES (1,'uji','user','Tanya',0);"
             )?)).await.unwrap();
             Self { dir, db }

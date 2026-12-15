@@ -18,6 +18,7 @@ mod counting_app;
 mod db;
 mod disk;
 mod docdate;
+mod docs_bc;
 mod documents;
 mod docx;
 mod embed;
@@ -31,12 +32,14 @@ mod guest;
 mod hybrid;
 mod image_index;
 mod import_access;
+mod info_update;
 mod ingest;
 mod jembatan;
 mod laporan;
 mod llm;
 mod microsoft;
 mod page;
+mod perpustakaan;
 mod pptx;
 mod rename_email;
 mod request_log;
@@ -228,6 +231,16 @@ Sumber Data.
 Untuk pertanyaan cara memakai atau mengisi app, dasarnya sumber Panduan-Aplikasi (tutorial resmi dari \
 email, termasuk screenshot langkahnya).";
 
+/// Tambahan `DOCS_PROMPT` kalau user boleh membaca sumber rujukan docs resmi Business Central.
+const REFERENCE_PROMPT: &str = "Panduan-Aplikasi adalah cara kerja Example Corp dan didahulukan. Untuk fitur standar \
+Business Central yang tidak dibahas di sana (arti field, setup, laporan, cara kerja fitur), cari juga \
+di docs resmi Microsoft: sumber app-Docs untuk pemakaian, app-Docs-Dev untuk administrasi, API, dan \
+AL. Keduanya sumber rujukan yang hanya dicari kalau namanya diisi di filter source, dan isinya \
+berbahasa Inggris, jadi pakai kata kunci Inggris dan nama page atau field seperti di BC. Kalau docs \
+resmi berbeda dengan Panduan-Aplikasi, ikuti Panduan-Aplikasi untuk proses Example Corp dan sebutkan bedanya. Jawaban \
+tetap memakai bahasa user walaupun sumbernya berbahasa Inggris; nama page, field, dan tombol tulis \
+seperti di layar BC.";
+
 /// Instruksi bawaan untuk tombol "Joke on", dipakai kalau `data/answer-style.md` tidak ada.
 /// Browser hanya mengirim nama gaya; instruksinya dari server, jadi user tidak bisa
 /// menyelipkan instruksi sistem.
@@ -236,12 +249,14 @@ yang sopan dan nyambung dengan topiknya. Isi jawaban tetap akurat dan lengkap. J
 soal keselamatan kerja, kecelakaan, angka, atau data perusahaan, dan jangan mengejek siapa pun.";
 
 /// Instruksi sistem untuk gaya jawaban yang dipilih, atau `None` kalau gayanya tidak dikenal.
+/// `reference`: user boleh membaca sumber rujukan, jadi instruksi docs resmi BC ikut.
 fn system_prompt(
     style: Option<&str>,
     joke_style: &str,
     user_name: &str,
     terms: &str,
     docs: bool,
+    reference: bool,
 ) -> Option<String> {
     // Nama dari akun bisa diisi bebas saat daftar, jadi dirapikan dan dikutip sebagai data:
     // tanpa baris baru, maksimal 60 karakter.
@@ -254,10 +269,10 @@ fn system_prompt(
         .take(60)
         .collect();
     let quoted = serde_json::Value::String(name).to_string();
-    let docs = if docs {
-        format!("\n\n{DOCS_PROMPT}")
-    } else {
-        String::new()
+    let docs = match (docs, reference) {
+        (true, true) => format!("\n\n{DOCS_PROMPT} {REFERENCE_PROMPT}"),
+        (true, false) => format!("\n\n{DOCS_PROMPT}"),
+        (false, _) => String::new(),
     };
     let terms = if terms.is_empty() {
         String::new()
@@ -360,6 +375,38 @@ struct ChatRequest {
     /// Kiriman terakhir dari tab yang sama; jawabannya tidak lagi ditunggu.
     #[serde(default)]
     previous_turn_id: Option<String>,
+    /// Nomor page Business Central di tab sebelah panel extension. Hanya petunjuk untuk
+    /// mendahulukan docs resmi page itu, jadi nilai yang tidak wajar diabaikan, bukan ditolak.
+    #[serde(default, deserialize_with = "hint_page")]
+    bc_page: Option<u32>,
+}
+
+fn hint_page<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<u32>, D::Error> {
+    Ok(Option::<serde_json::Value>::deserialize(d)?
+        .and_then(|value| value.as_u64())
+        .and_then(|page| u32::try_from(page).ok()))
+}
+
+/// Docs resmi untuk page BC dari extension, hanya dari sumber rujukan yang boleh dibaca
+/// user. `.learn.tsv` dibaca di thread blocking karena bisa beberapa MB saat pertama dibaca.
+async fn reference_page(
+    sources: &[config::SourceConfig],
+    user: &AuthUser,
+    page: u32,
+) -> Option<Arc<docs_bc::BcPage>> {
+    let roots: Vec<(String, std::path::PathBuf)> = sources
+        .iter()
+        .filter(|s| s.rujukan && acl::can_read(user, Some(&s.visibility)))
+        .map(|s| (s.name.clone(), s.path.clone()))
+        .collect();
+    if roots.is_empty() {
+        return None;
+    }
+    tokio::task::spawn_blocking(move || docs_bc::BcPage::find(page, &roots))
+        .await
+        .ok()
+        .flatten()
+        .map(Arc::new)
 }
 
 const MAX_MESSAGE_CHARS: usize = 20_000;
@@ -417,7 +464,12 @@ const USAGE: &str = "Pemakaian:
   rag-hub-server slot pindah A|B [--commit SHA]        pindah ke slot yang sudah siap (SHA untuk binary lama)
   rag-hub-server slot aktifkan A|B [--commit SHA]      pilih slot aktif secara manual
   rag-hub-server slot deploy --dari <folder>           pilih, siapkan, lalu pindah slot dalam satu perintah
-  rag-hub-server backup-harian [--pasang-task] [--hub <folder>] [--shared-storage <folder>] [--simpan-hari N]";
+  rag-hub-server backup-harian [--pasang-task] [--hub <folder>] [--shared-storage <folder>] [--simpan-hari N]
+  rag-hub-server docs-bc [--folder <folder>] [--ingest <config.toml>]
+                                                       salin docs resmi Business Central dari GitHub
+                                                       (bawaan D:\\App\\docs-bc); --ingest lalu meng-ingest
+  rag-hub-server docs-bc --pasang-task --ingest <config.toml> [--folder <folder>]
+                                                       pasang task mingguan (Minggu 03.30) untuk perintah itu";
 
 /// Filter log bawaan server, di konsol maupun di file log service. async-openai mencatat
 /// isi respons mentah (SSE yang gagal dibaca, body error 5xx) sebelum error sampai ke kode
@@ -480,6 +532,9 @@ async fn cli(args: Vec<String>) -> anyhow::Result<()> {
     if args.first().map(String::as_str) == Some("embed") {
         std::panic::set_hook(Box::new(|_| {}));
         return embed::cli(&args[1..]);
+    }
+    if args.first().map(String::as_str) == Some("docs-bc") {
+        return docs_bc::cli(&args[1..]);
     }
     if let Some(command @ ("eval-siapkan" | "eval")) = args.first().map(String::as_str) {
         // Jalur evaluasi tidak mengaktifkan log pustaka yang bisa memuat data internal.
@@ -785,6 +840,12 @@ async fn serve(
             tokio::time::sleep(std::time::Duration::from_secs(6 * 60 * 60)).await;
         }
     });
+    tokio::spawn(perpustakaan::isi_index_lama(state.db.clone()));
+    tokio::spawn(perpustakaan::baca_gambar_terus(
+        state.db.clone(),
+        state.files_dir.clone(),
+        state.llm.clone(),
+    ));
     if !cfg.pricing.fx_url.trim().is_empty() {
         tokio::spawn(fx::refresh_loop(
             state.db.clone(),
@@ -808,7 +869,8 @@ async fn serve(
         .with_context(|| format!("tidak bisa membuka {}", cfg.bind))?;
     tracing::info!("rag-hub jalan di http://{}", cfg.bind);
     ready();
-    // Alamat soket dipakai untuk batas per perangkat: pertanyaan tamu, masuk, dan daftar.
+    // Alamat soket dipakai untuk batas per perangkat: pertanyaan tamu, masuk, mulai login
+    // Microsoft, dan daftar.
     let app = app.into_make_service_with_connect_info::<std::net::SocketAddr>();
     // Saat diminta berhenti, koneksi baru langsung ditolak (reverse proxy beralih ke instans lain), dan
     // jawaban yang sedang mengalir ditunggu sampai `shutdown_grace_secs`.
@@ -923,8 +985,9 @@ fn page_csp(extension_ids: &[String]) -> axum::http::HeaderValue {
 /// berisi hash isi) boleh disimpan permanen. Tanpa ini browser bisa memakai index.html lama
 /// yang menunjuk ke file assets yang sudah terhapus setelah update, dan halamannya kosong.
 /// Hanya teks, JavaScript, dan WebAssembly; mime_guess melabeli modul `.mjs` (worker pdf.js)
-/// `application/javascript`. SSE tidak boleh ditahan, dan file unduhan sudah padat serta
-/// memakai Range, yang dimatikan begitu isinya dikompres.
+/// `application/javascript`. SSE tidak boleh ditahan, dan file unduhan biner sudah padat serta
+/// memakai Range, yang dimatikan begitu isinya dikompres. Teks biasa (transkrip, CSV, Markdown)
+/// ikut dikompres; jawaban sebagian (206, membawa Content-Range) dilewati tower-http.
 fn compression() -> CompressionLayer<impl Predicate> {
     use axum::http::{Extensions, HeaderMap, StatusCode, Version, header};
     let text = |_: StatusCode, _: Version, headers: &HeaderMap, _: &Extensions| {
@@ -936,6 +999,9 @@ fn compression() -> CompressionLayer<impl Predicate> {
                 matches!(
                     kind.trim(),
                     "text/html"
+                        | "text/plain"
+                        | "text/csv"
+                        | "text/markdown"
                         | "text/css"
                         | "text/javascript"
                         | "application/javascript"
@@ -956,6 +1022,10 @@ async fn cache_headers(
     use axum::http::{HeaderValue, header};
     let path = req.uri().path().to_string();
     let mut res = next.run(req).await;
+    // Semua jawaban sudah memakai Content-Type yang benar; browser tidak perlu menebak.
+    res.headers_mut()
+        .entry(header::X_CONTENT_TYPE_OPTIONS)
+        .or_insert(HeaderValue::from_static("nosniff"));
     if path.starts_with("/api/") {
         return res;
     }
@@ -1034,6 +1104,8 @@ fn router(state: Arc<AppState>) -> Router {
         .route("/api/admin/usage", get(usage::admin_report))
         .route("/api/conversations", get(conversations::list))
         .route("/api/apps", get(apps::list))
+        .route("/api/info-update", get(info_update::lihat))
+        .route("/api/info-update/dilihat", post(info_update::dilihat))
         .nest("/api/apps/counting-app", counting_app::router())
         .nest("/api/laporan-it", laporan::aplikasi::router())
         .nest("/api/jembatan", jembatan::router())
@@ -1047,7 +1119,12 @@ fn router(state: Arc<AppState>) -> Router {
             delete(archive::conversation),
         )
         .route("/api/files", get(files::list))
-        .route("/api/files/{id}", get(files::download))
+        .route("/api/files/perpustakaan", post(perpustakaan::simpan))
+        .route("/api/files/search", post(perpustakaan::cari_route))
+        .route(
+            "/api/files/{id}",
+            get(files::download).delete(perpustakaan::sembunyikan),
+        )
         .route("/api/files/{id}/preview", get(files::preview))
         .route("/api/files/{id}/sheet", get(files::sheet))
         .route("/api/attachments", post(attachments::upload))
@@ -1095,6 +1172,7 @@ async fn tanya(message: &str, joke: bool, docs: bool) -> anyhow::Result<()> {
         "Alex",
         &load_terms(&cfg.data_dir.join(TERMS_FILE)).await,
         docs.is_some(),
+        cfg.sources.iter().any(|s| s.rujukan),
     )
     .expect("gaya bawaan selalu dikenal");
     let history = [ChatMessage {
@@ -1119,10 +1197,12 @@ async fn tanya(message: &str, joke: bool, docs: bool) -> anyhow::Result<()> {
                     email: "tanya@lokal".into(),
                     name: "Alex".into(),
                     departments: vec![],
+                    big_five: false,
                     role: acl::Role::Admin,
                 },
                 sources: Arc::new(cfg.sources.clone()),
                 session: None,
+                bc_page: None,
             }),
             None => None,
         },
@@ -1390,6 +1470,11 @@ async fn chat(
         &user.name,
         &load_terms(&state.files_dir.with_file_name(TERMS_FILE)).await,
         state.docs.is_some(),
+        // Sama dengan search_tool: instruksi docs resmi hanya kalau sumbernya boleh dibaca.
+        state
+            .sources
+            .iter()
+            .any(|s| s.rujukan && acl::can_read(&user, Some(&s.visibility))),
     ) else {
         return Err(error::ApiError::bad_request("Gaya jawaban tidak dikenal."));
     };
@@ -1466,6 +1551,10 @@ async fn chat(
         .to_string(),
     );
 
+    let bc_page = match (&state.docs, req.bc_page) {
+        (Some(_), Some(page)) => reference_page(&state.sources, &user, page).await,
+        _ => None,
+    };
     let task_state = state.clone();
     let conversation_id = turn.id.clone();
     let question_id = turn.question_id;
@@ -1491,6 +1580,7 @@ async fn chat(
             user: user.clone(),
             sources: state.sources.clone(),
             session: Some(session),
+            bc_page,
         }),
     };
     tokio::spawn(async move {
@@ -1535,7 +1625,7 @@ async fn chat(
                 () = superseded => (),
             }
         });
-        let outcome = agent::run(
+        let mut outcome = agent::run(
             &task_state.llm,
             &system,
             &history,
@@ -1548,6 +1638,13 @@ async fn chat(
         drop(events);
         let _ = forward.await;
         let forced = *shutdown.borrow();
+        // Browser menutup koneksi karena user menekan Hentikan, mengirim pesan berikutnya, atau
+        // menutup halaman. Itu pilihan user, jadi disimpan sebagai dihentikan, bukan gagal.
+        // Jaringan browser yang putus tidak bisa dibedakan dari itu.
+        let stopped = !forced && outcome.error.as_deref() == Some(agent::CLOSED);
+        if outcome.error.is_some() && !stopped {
+            agent::finish_pending(&mut outcome.steps);
+        }
         let (status, reason) = match outcome.error.as_deref() {
             Some(agent::CLOSED) if forced => (Status::Stopped, Some("shutdown")),
             Some(agent::CLOSED) => (Status::Stopped, Some("client_disconnected")),
@@ -1573,7 +1670,13 @@ async fn chat(
             }
         }
         usage.add(outcome.usage);
-        let partial = outcome.error.is_some() && !outcome.answer.trim().is_empty();
+        let ending = if stopped {
+            conversations::Ending::Stopped
+        } else if outcome.error.is_some() && !outcome.answer.trim().is_empty() {
+            conversations::Ending::Cut
+        } else {
+            conversations::Ending::Complete
+        };
         let mut answer = outcome.answer;
         if answer.trim().is_empty() && !outcome.files.is_empty() {
             let names: Vec<&str> = outcome.files.iter().map(|f| f.name.as_str()).collect();
@@ -1598,7 +1701,7 @@ async fn chat(
                 file_ids: outcome.files.iter().map(|f| f.id.clone()).collect(),
                 sources: outcome.sources,
                 areas: ctx.files.areas(),
-                partial,
+                ending,
             },
         )
         .await;

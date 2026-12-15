@@ -718,6 +718,7 @@ fn source(doc: &DocumentRow, hash: store::Hash, location: &str, similar: bool) -
             similar,
             evidence_only: false,
         }),
+        file: None,
     }
 }
 

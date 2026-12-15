@@ -3,6 +3,7 @@ export const COPY = {
   wrong: ["Gunakan akun kantor", "Akun yang dipilih bukan akun Microsoft kantor APP.", "Pilih akun lain"],
   access: ["Akses belum tersedia", "Akun kantor kamu belum ada di daftar akses Bakase. Hubungi tim IT untuk meminta akses."],
   unavailable: ["Microsoft sedang tidak bisa dihubungi", "Tunggu sebentar, lalu coba lagi.", "Coba lagi"],
+  busy: ["Terlalu banyak percobaan masuk", "Banyak percobaan masuk dari jaringan yang sama. Tunggu sebentar, lalu coba lagi.", "Coba lagi"],
   canceled: ["Proses masuk dibatalkan", "Kamu bisa mencoba lagi saat siap.", "Coba lagi"],
   expired: ["Waktu masuk habis", "Kembali ke halaman masuk dan mulai lagi.", "Coba lagi"],
   invalid: ["Proses masuk tidak dapat diverifikasi", "Mulai lagi dari halaman masuk Bakase.", "Coba lagi"],
